@@ -248,3 +248,9 @@ $RECYCLE.BIN/
 *.lnk
 
 # End of https://www.toptal.com/developers/gitignore/api/windows,c++,python,git
+# SonoView local data and build settings
+/vcpkg_installed/
+/data/
+/CMakeUserPresets.json
+*.dcm
+*.dicom

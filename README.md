@@ -1,1 +1,59 @@
 # sonoview
+
+Windows용 C++17 초음파 DICOM 뷰어입니다. 첫 빌드는 비압축 단일 프레임, 부호 없는 8비트 `MONOCHROME2` 픽셀을 읽습니다. 콘솔과 Qt Widgets 화면이 같은 로더와 거리 계산을 사용합니다.
+
+## Antigravity에서 빌드
+
+이 폴더를 Antigravity IDE로 연 뒤 통합 터미널에서 x64 개발 환경을 시작합니다. 이 PC의 Visual Studio 2022 Build Tools와 vcpkg는 `E:\SonoViewTools`에 있습니다. 다른 환경에서는 설치 경로를 바꿉니다.
+
+```powershell
+cmd.exe /k E:\SonoViewTools\VS2022\Common7\Tools\VsDevCmd.bat -arch=x64 -host_arch=x64
+```
+
+이어서 같은 터미널의 개발자 명령 프롬프트에서 실행합니다.
+
+```bat
+cl
+cmake --version
+set VCPKG_ROOT=E:\SonoViewTools\vcpkg
+cmake --preset x64 -DSONOVIEW_BUILD_VIEWER=OFF
+cmake --build --preset x64-release
+```
+
+Visual Studio Installer의 **C++를 사용한 데스크톱 개발** 워크로드에서 **MSVC x64/x86**, **Windows SDK**, **Windows용 C++ CMake 도구**를 설치합니다. DCMTK 3.7.1은 CMake가 vcpkg manifest에서 가져옵니다. [Microsoft 설치 안내](https://learn.microsoft.com/cpp/build/vscpp-step-0-installation)
+
+## 신장 DICOM 검증
+
+원본은 `data\us-kidney-cmb-crc-series.zip`입니다. 아래 파일은 같은 ZIP에서 추출한 흑백 및 RGB 샘플입니다.
+
+```bat
+build\x64\Release\sonoview-check.exe E:\SonoViewTools\fixtures\kidney-gray.dcm
+build\x64\Release\sonoview-check.exe E:\SonoViewTools\fixtures\kidney-rgb.dcm
+build\x64\Release\sonoview-check.exe E:\SonoViewTools\fixtures\kidney-gray.dcm 100 200 110 210
+build\x64\Release\sonoview-check.exe E:\SonoViewTools\fixtures\kidney-gray.dcm 1 200 11 210
+```
+
+| 입력 | 확인 결과 |
+| --- | --- |
+| 흑백 | `1552 x 970`, `MONOCHROME2`, 8비트, 1프레임, 픽셀 1,505,440개 |
+| RGB | `Unsupported DICOM format` 및 종료 코드 3 |
+| 두 점 모두 보정 영역 안 | `2.873 mm` |
+| 한 점이 보정 영역 밖 | `14.142 px` |
+
+좌표는 원본 영상 왼쪽 위를 `(0, 0)`으로 셉니다. DICOM의 `Sequence of Ultrasound Regions`에서 각 축의 픽셀 간격과 단위를 읽습니다. 두 점이 같은 유효 2D 보정 영역에 있을 때 cm/px를 mm/px로 바꿔 거리를 계산합니다. [DICOM US Region Calibration Module](https://dicom.nema.org/medical/dicom/2022a/output/chtml/part03/sect_C.8.5.5.html)
+
+## Qt 화면
+
+같은 개발자 명령 프롬프트에서 Qt 6 MSVC x64 경로를 지정합니다.
+
+```bat
+set QT_ROOT=E:\SonoViewTools\Qt\6.8.3\msvc2022_64
+cmake --preset x64 -DSONOVIEW_BUILD_VIEWER=ON -DCMAKE_PREFIX_PATH="%QT_ROOT%"
+cmake --build --preset x64-release
+set PATH=%QT_ROOT%\bin;%PATH%
+build\x64\Release\sonoview.exe E:\SonoViewTools\fixtures\kidney-gray.dcm
+```
+
+영상에서 두 점을 클릭하면 상태 표시줄에 원본 좌표와 거리가 나옵니다. 세 번째 클릭으로 새 측정을 시작하고, Esc로 측정을 지웁니다.
+
+Qt 화면의 클릭 테스트에서도 `(100, 200) → (110, 210)`에서 `2.873 mm`, `(1, 200) → (11, 210)`에서 `14.142 px`를 확인했습니다.
