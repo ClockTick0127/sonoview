@@ -2,6 +2,8 @@
 
 Windows용 C++17 초음파 DICOM 뷰어입니다. 첫 빌드는 비압축 단일 프레임, 부호 없는 8비트 `MONOCHROME2` 픽셀을 읽습니다. 콘솔과 Qt Widgets 화면이 같은 로더와 거리 계산을 사용합니다.
 
+구현 현황과 검증 결과는 [개발 진행 기록](docs/PROGRESS.md)에 정리합니다.
+
 ## Antigravity에서 빌드
 
 이 폴더를 Antigravity IDE로 연 뒤 통합 터미널에서 x64 개발 환경을 시작합니다. 이 PC의 Visual Studio 2022 Build Tools와 vcpkg는 `E:\SonoViewTools`에 있습니다. 다른 환경에서는 설치 경로를 바꿉니다.
@@ -54,6 +56,8 @@ set PATH=%QT_ROOT%\bin;%PATH%
 build\x64\Release\sonoview.exe E:\SonoViewTools\fixtures\kidney-gray.dcm
 ```
 
-영상에서 두 점을 클릭하면 상태 표시줄에 원본 좌표와 거리가 나옵니다. 세 번째 클릭으로 새 측정을 시작하고, Esc로 측정을 지웁니다.
+- 마우스 휠로 포인터가 가리키는 위치를 확대·축소합니다.
+- 마우스 오른쪽 또는 가운데 버튼을 누른 채 드래그하면 영상을 이동합니다. **Fit image** 또는 F를 누르면 영상이 창에 맞춰집니다.
+- 왼쪽 버튼으로 두 점을 선택하면 상태 표시줄에 원본 좌표와 거리가 나옵니다. 세 번째 클릭으로 새 측정을 시작하고, Esc로 측정을 지웁니다.
 
 Qt 화면의 클릭 테스트에서도 `(100, 200) → (110, 210)`에서 `2.873 mm`, `(1, 200) → (11, 210)`에서 `14.142 px`를 확인했습니다.

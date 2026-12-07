@@ -11,9 +11,11 @@
 #include <QPainter>
 #include <QStatusBar>
 #include <QToolBar>
+#include <QWheelEvent>
 #include <QWidget>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <utility>
@@ -41,7 +43,17 @@ public:
         }
         image_ = std::move(image);
         preview_ = std::move(preview);
+        fitImage();
         clearMeasurement();
+    }
+
+    void fitImage()
+    {
+        zoom_ = 1.0;
+        imageCenter_ = QPointF(image_.width / 2.0, image_.height / 2.0);
+        panPosition_.reset();
+        unsetCursor();
+        update();
     }
 
     void clearMeasurement()
@@ -85,9 +97,40 @@ protected:
         painter.drawEllipse(first, 3.5, 3.5);
     }
 
+    void wheelEvent(QWheelEvent* event) override
+    {
+        if (preview_.isNull() || !imageRect().contains(event->position())) {
+            event->ignore();
+            return;
+        }
+
+        const int angleDelta = event->angleDelta().y();
+        const double steps = angleDelta != 0 ? angleDelta / 120.0 : event->pixelDelta().y() / 120.0;
+        if (steps == 0) {
+            event->ignore();
+            return;
+        }
+
+        const auto cursorOffset = event->position() - viewportCenter();
+        const double oldScale = imageScale();
+        zoom_ = std::clamp(zoom_ * std::pow(1.2, steps), 1.0, 16.0);
+        imageCenter_ += cursorOffset / oldScale - cursorOffset / imageScale();
+        clampImageCenter();
+        update();
+        event->accept();
+    }
+
     void mousePressEvent(QMouseEvent* event) override
     {
-        if (event->button() != Qt::LeftButton || preview_.isNull()) {
+        if (preview_.isNull() || panPosition_) {
+            return;
+        }
+        if (event->button() == Qt::MiddleButton || event->button() == Qt::RightButton) {
+            panPosition_ = event->position();
+            setCursor(Qt::ClosedHandCursor);
+            return;
+        }
+        if (event->button() != Qt::LeftButton) {
             return;
         }
         const auto target = imageRect();
@@ -118,14 +161,59 @@ protected:
         update();
     }
 
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (!panPosition_) {
+            return;
+        }
+        imageCenter_ -= (event->position() - *panPosition_) / imageScale();
+        panPosition_ = event->position();
+        clampImageCenter();
+        update();
+    }
+
+    void mouseReleaseEvent(QMouseEvent* event) override
+    {
+        if (panPosition_ && !(event->buttons() & (Qt::MiddleButton | Qt::RightButton))) {
+            panPosition_.reset();
+            unsetCursor();
+        }
+    }
+
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QWidget::resizeEvent(event);
+        if (!preview_.isNull()) {
+            clampImageCenter();
+        }
+    }
+
 private:
+    double imageScale() const
+    {
+        return zoom_ * std::min(static_cast<double>(width()) / image_.width,
+                               static_cast<double>(height()) / image_.height);
+    }
+
+    QPointF viewportCenter() const
+    {
+        return {width() / 2.0, height() / 2.0};
+    }
+
+    void clampImageCenter()
+    {
+        const double scale = imageScale();
+        const double halfWidth = std::min(width() / (2 * scale), image_.width / 2.0);
+        const double halfHeight = std::min(height() / (2 * scale), image_.height / 2.0);
+        imageCenter_.setX(std::clamp(imageCenter_.x(), halfWidth, image_.width - halfWidth));
+        imageCenter_.setY(std::clamp(imageCenter_.y(), halfHeight, image_.height - halfHeight));
+    }
+
     QRectF imageRect() const
     {
-        const double scale = std::min(static_cast<double>(width()) / image_.width,
-                                      static_cast<double>(height()) / image_.height);
-        const QSizeF size(image_.width * scale, image_.height * scale);
-        return {(width() - size.width()) / 2, (height() - size.height()) / 2,
-                size.width(), size.height()};
+        const double scale = imageScale();
+        return {viewportCenter() - imageCenter_ * scale,
+                QSizeF(image_.width * scale, image_.height * scale)};
     }
 
     QPointF widgetPoint(const QRectF& target, sonoview::Point point) const
@@ -137,6 +225,9 @@ private:
     QStatusBar& status_;
     sonoview::Image image_{};
     QImage preview_;
+    double zoom_ = 1.0;
+    QPointF imageCenter_;
+    std::optional<QPointF> panPosition_;
     std::optional<sonoview::Point> first_;
     std::optional<sonoview::Point> second_;
 };
@@ -156,6 +247,9 @@ int main(int argc, char** argv)
     toolbar->setMovable(false);
     auto* open = toolbar->addAction(QObject::tr("Open DICOM"));
     open->setShortcut(QKeySequence::Open);
+    auto* fit = toolbar->addAction(QObject::tr("Fit image"));
+    fit->setShortcut(Qt::Key_F);
+    fit->setEnabled(false);
     auto* clear = toolbar->addAction(QObject::tr("Clear measurement"));
     clear->setShortcut(Qt::Key_Escape);
     clear->setEnabled(false);
@@ -163,6 +257,7 @@ int main(int argc, char** argv)
     const auto openFile = [&](const QString& path) {
         try {
             view->open(path);
+            fit->setEnabled(true);
             clear->setEnabled(true);
         } catch (const sonoview::UnsupportedDicom& error) {
             QMessageBox::warning(&window, QObject::tr("Unsupported DICOM format"),
@@ -179,6 +274,7 @@ int main(int argc, char** argv)
             openFile(path);
         }
     });
+    QObject::connect(fit, &QAction::triggered, view, &ImageView::fitImage);
     QObject::connect(clear, &QAction::triggered, view, &ImageView::clearMeasurement);
 
     window.show();
