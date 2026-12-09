@@ -1,6 +1,6 @@
 # sonoview
 
-Windows용 C++17 초음파 DICOM 뷰어입니다. 첫 빌드는 비압축 단일 프레임, 부호 없는 8비트 `MONOCHROME2` 픽셀을 읽습니다. 콘솔과 Qt Widgets 화면이 같은 로더와 거리 계산을 사용합니다.
+Windows용 C++17 초음파 영상 뷰어입니다. Qt Widgets에서 PNG, JPEG와 비압축 단일 프레임, 부호 없는 8비트 `MONOCHROME2` DICOM을 엽니다. 콘솔과 Qt 화면은 DICOM 로더와 거리 계산을 공유합니다.
 
 구현 현황과 검증 결과는 [개발 진행 기록](docs/PROGRESS.md)에 정리합니다.
 
@@ -56,8 +56,11 @@ set PATH=%QT_ROOT%\bin;%PATH%
 build\x64\Release\sonoview.exe E:\SonoViewTools\fixtures\kidney-gray.dcm
 ```
 
+- **Open image** 또는 Ctrl+O로 PNG, JPEG(`.jpg`, `.jpeg`)와 DICOM을 엽니다. PNG와 JPEG는 파일 내용으로 형식을 확인합니다. 확장자가 없거나 다른 확장자가 붙은 파일은 **All files**에서 선택할 수 있습니다.
+- PNG와 JPEG의 거리는 px로 표시합니다. JPEG의 EXIF 방향 정보는 화면에 적용합니다.
+- **Brightness**와 **Contrast** 슬라이더로 밝기와 명암을 조절합니다. **Restore original**을 누르면 두 슬라이더가 0으로 돌아가고 처음 열었을 때처럼 표시됩니다. 확대 상태와 측정점은 유지됩니다.
 - 마우스 휠로 포인터가 가리키는 위치를 확대·축소합니다.
 - 마우스 오른쪽 또는 가운데 버튼을 누른 채 드래그하면 영상을 이동합니다. **Fit image** 또는 F를 누르면 영상이 창에 맞춰집니다.
-- 왼쪽 버튼으로 두 점을 선택하면 상태 표시줄에 원본 좌표와 거리가 나옵니다. 세 번째 클릭으로 새 측정을 시작하고, Esc로 측정을 지웁니다.
+- 왼쪽 버튼으로 두 점을 선택하면 상태 표시줄에 원본 좌표와 거리가 나옵니다. JPEG는 화면에서 선택한 위치를 방향 보정 전 원본 픽셀 좌표로 표시합니다. 세 번째 클릭으로 새 측정을 시작하고, Esc로 측정을 지웁니다.
 
 Qt 화면의 클릭 테스트에서도 `(100, 200) → (110, 210)`에서 `2.873 mm`, `(1, 200) → (11, 210)`에서 `14.142 px`를 확인했습니다.

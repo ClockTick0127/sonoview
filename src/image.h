@@ -29,6 +29,6 @@ struct Distance {
     bool inMillimetres;
 };
 
-Distance measure(const Image& image, Point first, Point second);
+Distance measure(const std::vector<CalibrationRegion>& regions, Point first, Point second);
 
 }  // namespace sonoview

@@ -13,13 +13,13 @@ bool contains(const CalibrationRegion& region, Point point)
 
 }  // namespace
 
-Distance measure(const Image& image, Point first, Point second)
+Distance measure(const std::vector<CalibrationRegion>& regions, Point first, Point second)
 {
     const double dx = static_cast<double>(second.x) - first.x;
     const double dy = static_cast<double>(second.y) - first.y;
     const CalibrationRegion* calibration = nullptr;
 
-    for (const auto& region : image.calibration) {
+    for (const auto& region : regions) {
         if (!contains(region, first) || !contains(region, second)) {
             continue;
         }

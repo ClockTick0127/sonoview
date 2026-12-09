@@ -48,7 +48,7 @@ int main(int argc, char** argv)
                                         coordinate(argv[3], image.height)};
             const sonoview::Point second{coordinate(argv[4], image.width),
                                          coordinate(argv[5], image.height)};
-            const auto distance = sonoview::measure(image, first, second);
+            const auto distance = sonoview::measure(image.calibration, first, second);
             std::cout << std::fixed << std::setprecision(3) << distance.value
                       << (distance.inMillimetres ? " mm\n" : " px\n");
         }
