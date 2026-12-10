@@ -50,7 +50,7 @@ build\x64\Release\sonoview-check.exe E:\SonoViewTools\fixtures\kidney-gray.dcm 1
 
 ```bat
 set QT_ROOT=E:\SonoViewTools\Qt\6.8.3\msvc2022_64
-cmake --preset x64 -DSONOVIEW_BUILD_VIEWER=ON -DCMAKE_PREFIX_PATH="%QT_ROOT%"
+cmake --preset x64 -DSONOVIEW_BUILD_VIEWER=ON -DBUILD_TESTING=ON -DCMAKE_PREFIX_PATH="%QT_ROOT%"
 cmake --build --preset x64-release
 set PATH=%QT_ROOT%\bin;%PATH%
 build\x64\Release\sonoview.exe E:\SonoViewTools\fixtures\kidney-gray.dcm
@@ -64,3 +64,19 @@ build\x64\Release\sonoview.exe E:\SonoViewTools\fixtures\kidney-gray.dcm
 - 왼쪽 버튼으로 두 점을 선택하면 상태 표시줄에 원본 좌표와 거리가 나옵니다. JPEG는 화면에서 선택한 위치를 방향 보정 전 원본 픽셀 좌표로 표시합니다. 세 번째 클릭으로 새 측정을 시작하고, Esc로 측정을 지웁니다.
 
 Qt 화면의 클릭 테스트에서도 `(100, 200) → (110, 210)`에서 `2.873 mm`, `(1, 200) → (11, 210)`에서 `14.142 px`를 확인했습니다.
+
+## 영상 필터
+
+**Filter**에서 Gaussian, Median (C++), Median (OpenCV), Bilateral을 선택합니다. **Kernel size**는 3 × 3 또는 5 × 5이며, Bilateral에서는 **Color sigma**로 밝기나 색 차이가 큰 주변 픽셀을 얼마나 반영할지 조절합니다. 뷰어를 구성할 때 vcpkg가 OpenCV를 설치합니다. [OpenCV 필터 문서](https://docs.opencv.org/4.x/d4/d86/group__imgproc__filter.html)
+
+필터는 처음 읽은 영상부터 계산하며 밝기·명암을 그 결과에 적용합니다. **Show original**을 누르면 현재 설정을 둔 채 원본과 처리 결과를 번갈아 볼 수 있습니다. **Restore original**을 누르면 필터와 밝기·명암 설정을 초기화합니다. 측정점과 확대·이동 상태는 유지됩니다.
+
+## Qt 회귀 테스트
+
+Qt Release 빌드를 마친 뒤 개발자 명령 프롬프트에서 실행합니다.
+
+```bat
+ctest --test-dir build/x64 -C Release --output-on-failure
+```
+
+CTest는 Qt 오프스크린에서 이미지 열기, JPEG의 EXIF 방향 8가지, 확대·이동 후 거리, 밝기·명암 조절과 원본 복원, 세 필터의 결과와 두 Median 구현의 픽셀 일치, 필터 적용 후 원본 비교와 거리 유지를 확인합니다. PNG, JPEG와 DICOM 테스트 파일은 실행할 때 임시 폴더에 생성합니다.

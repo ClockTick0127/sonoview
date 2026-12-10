@@ -1,7 +1,10 @@
+#include "viewer.h"
+
 #include "dicom.h"
+#include "filters.h"
 
 #include <QAction>
-#include <QApplication>
+#include <QComboBox>
 #include <QException>
 #include <QFileDialog>
 #include <QFutureWatcher>
@@ -15,25 +18,38 @@
 #include <QPainter>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStatusBar>
+#include <QTimer>
 #include <QToolBar>
 #include <QWheelEvent>
 #include <QWidget>
 #include <QtConcurrentRun>
 
 #include <algorithm>
-#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace {
 
+using sonoview::FilterSettings;
+using sonoview::ImageFilter;
+
 struct Appearance {
-    int brightness;
-    int contrast;
+    int brightness = 0;
+    int contrast = 0;
+    FilterSettings filter;
+
+    bool isOriginal() const
+    {
+        return brightness == 0 && contrast == 0 && filter.kind == ImageFilter::None;
+    }
 };
 
 template<typename Channel>
@@ -43,7 +59,7 @@ auto appearanceLevels(Appearance appearance)
     constexpr double midpoint = maximum / 2.0;
     const double offset = appearance.brightness * maximum / 100.0;
     const double gain = 1.0 + appearance.contrast / 100.0;
-    std::array<Channel, maximum + 1> levels{};
+    std::vector<Channel> levels(maximum + 1);
     for (int level = 0; level <= maximum; ++level) {
         const double adjusted = midpoint + (level - midpoint) * gain + offset;
         levels[level] = static_cast<Channel>(std::lround(std::clamp(adjusted, 0.0,
@@ -53,7 +69,8 @@ auto appearanceLevels(Appearance appearance)
 }
 
 template<typename Pixel, typename Transform>
-QImage adjustPixels(const QImage& source, QImage::Format format, Transform transform)
+QImage adjustPixels(const QImage& source, QImage::Format format, const std::atomic_bool& canceled,
+                    Transform transform)
 {
     QImage adjusted = source.convertToFormat(format);
     auto* pixels = adjusted.bits();
@@ -61,6 +78,9 @@ QImage adjustPixels(const QImage& source, QImage::Format format, Transform trans
         return {};
     }
     for (int y = 0; y < adjusted.height(); ++y) {
+        if (canceled.load(std::memory_order_relaxed)) {
+            return {};
+        }
         auto* row = reinterpret_cast<Pixel*>(pixels + y * adjusted.bytesPerLine());
         for (int x = 0; x < adjusted.width(); ++x) {
             row[x] = transform(row[x]);
@@ -69,21 +89,55 @@ QImage adjustPixels(const QImage& source, QImage::Format format, Transform trans
     return adjusted;
 }
 
-QImage adjustImage(const QImage& source, Appearance appearance)
+QImage adjustImage(const QImage& source, Appearance appearance, const std::atomic_bool& canceled)
 {
     if (source.format() == QImage::Format_Grayscale16 || source.depth() == 64) {
         const auto levels = appearanceLevels<quint16>(appearance);
-        return adjustPixels<QRgba64>(source, QImage::Format_RGBA64, [&levels](QRgba64 pixel) {
+        return adjustPixels<QRgba64>(source, QImage::Format_RGBA64, canceled, [&levels](QRgba64 pixel) {
             return QRgba64::fromRgba64(levels[pixel.red()], levels[pixel.green()],
                                        levels[pixel.blue()], pixel.alpha());
         });
     }
 
     const auto levels = appearanceLevels<quint8>(appearance);
-    return adjustPixels<QRgb>(source, QImage::Format_ARGB32, [&levels](QRgb pixel) {
+    return adjustPixels<QRgb>(source, QImage::Format_ARGB32, canceled, [&levels](QRgb pixel) {
         return qRgba(levels[qRed(pixel)], levels[qGreen(pixel)], levels[qBlue(pixel)],
                      qAlpha(pixel));
     });
+}
+
+bool sameFilter(FilterSettings first, FilterSettings second)
+{
+    if (first.kind != second.kind) {
+        return false;
+    }
+    return first.kind == ImageFilter::None || (first.kernelSize == second.kernelSize
+        && (first.kind != ImageFilter::Bilateral || first.colorSigma == second.colorSigma));
+}
+
+struct FilteredPreview {
+    FilterSettings filter;
+    QImage image;
+};
+
+struct ProcessedImage {
+    QImage filtered;
+    QImage display;
+};
+
+ProcessedImage processImage(const QImage& source, Appearance appearance, bool needsFilter,
+                            const std::shared_ptr<std::atomic_bool>& canceled)
+{
+    if (canceled->load(std::memory_order_relaxed)) {
+        return {};
+    }
+
+    const auto filtered = needsFilter ? sonoview::applyFilter(source, appearance.filter, canceled.get())
+                                      : source;
+    if (filtered.isNull() || (appearance.brightness == 0 && appearance.contrast == 0)) {
+        return {filtered, filtered};
+    }
+    return {filtered, adjustImage(filtered, appearance, *canceled)};
 }
 
 class ImageView : public QWidget {
@@ -94,8 +148,11 @@ public:
         : QWidget(parent), status_(status)
     {
         setMinimumSize(400, 300);
-        connect(&appearanceWatcher_, &QFutureWatcher<QImage>::finished,
-                this, &ImageView::finishAppearanceUpdate);
+    }
+
+    ~ImageView() override
+    {
+        abandonAppearanceUpdate();
     }
 
     void open(const QString& path)
@@ -128,23 +185,34 @@ public:
         preview_ = std::move(preview);
         calibration_ = std::move(calibration);
         orientation_ = orientation;
-        setAppearance(0, 0);
+        setAppearance({});
         fitImage();
         clearMeasurement();
     }
 
-    void setAppearance(int brightness, int contrast)
+    void setAppearance(Appearance appearance)
     {
         ++appearanceRevision_;
-        if (brightness == 0 && contrast == 0) {
+        if (appearance.isOriginal()) {
+            abandonAppearanceUpdate();
             pendingAppearance_.reset();
+            filteredPreview_.reset();
             adjustedPreview_ = {};
             update();
             return;
         }
 
-        pendingAppearance_ = Appearance{brightness, contrast};
+        if (appearanceWatcher_ && !sameFilter(activeFilter_, appearance.filter)) {
+            abandonAppearanceUpdate();
+        }
+        pendingAppearance_ = appearance;
         startAppearanceUpdate();
+    }
+
+    void showOriginal(bool enabled)
+    {
+        showOriginal_ = enabled;
+        update();
     }
 
     void fitImage()
@@ -181,7 +249,8 @@ protected:
         }
 
         const auto target = imageRect();
-        painter.drawImage(target, adjustedPreview_.isNull() ? preview_ : adjustedPreview_);
+        const auto& display = showOriginal_ || adjustedPreview_.isNull() ? preview_ : adjustedPreview_;
+        painter.drawImage(target, display);
         if (!first_) {
             return;
         }
@@ -202,7 +271,8 @@ protected:
 
     void wheelEvent(QWheelEvent* event) override
     {
-        if (preview_.isNull() || !imageRect().contains(event->position())) {
+        const double oldScale = imageScale();
+        if (oldScale <= 0 || !imageRect().contains(event->position())) {
             event->ignore();
             return;
         }
@@ -215,7 +285,6 @@ protected:
         }
 
         const auto cursorOffset = event->position() - viewportCenter();
-        const double oldScale = imageScale();
         zoom_ = std::clamp(zoom_ * std::pow(1.2, steps), 1.0, 16.0);
         imageCenter_ += cursorOffset / oldScale - cursorOffset / imageScale();
         clampImageCenter();
@@ -238,13 +307,15 @@ protected:
         }
         const auto target = imageRect();
         const auto pos = event->position();
-        if (!target.contains(pos) || pos.x() >= target.right() || pos.y() >= target.bottom()) {
+        if (!(pos.x() >= target.left() && pos.x() < target.right()
+              && pos.y() >= target.top() && pos.y() < target.bottom())) {
             return;
         }
 
-        const sonoview::Point point{
-            static_cast<int>((pos.x() - target.left()) * preview_.width() / target.width()),
-            static_cast<int>((pos.y() - target.top()) * preview_.height() / target.height())};
+        const int x = static_cast<int>((pos.x() - target.left()) * preview_.width() / target.width());
+        const int y = static_cast<int>((pos.y() - target.top()) * preview_.height() / target.height());
+        const sonoview::Point point{std::clamp(x, 0, preview_.width() - 1),
+                                   std::clamp(y, 0, preview_.height() - 1)};
         if (!first_ || second_) {
             first_ = point;
             second_.reset();
@@ -271,8 +342,14 @@ protected:
         if (!panPosition_) {
             return;
         }
-        imageCenter_ -= (event->position() - *panPosition_) / imageScale();
+        const auto delta = event->position() - *panPosition_;
         panPosition_ = event->position();
+        const double scale = imageScale();
+        if (scale <= 0) {
+            return;
+        }
+
+        imageCenter_ -= delta / scale;
         clampImageCenter();
         update();
     }
@@ -288,48 +365,77 @@ protected:
     void resizeEvent(QResizeEvent* event) override
     {
         QWidget::resizeEvent(event);
-        if (!preview_.isNull()) {
-            clampImageCenter();
-        }
+        clampImageCenter();
     }
 
 private:
+    void abandonAppearanceUpdate()
+    {
+        if (appearanceWatcher_) {
+            appearanceCanceled_->store(true, std::memory_order_relaxed);
+            appearanceWatcher_->disconnect(this);
+            appearanceWatcher_->deleteLater();
+            appearanceWatcher_ = nullptr;
+            appearanceCanceled_.reset();
+        }
+    }
+
     void startAppearanceUpdate()
     {
-        if (activeAppearanceRevision_ || !pendingAppearance_) {
+        if (appearanceWatcher_ || !pendingAppearance_) {
             return;
         }
 
         const auto appearance = *pendingAppearance_;
         pendingAppearance_.reset();
-        activeAppearanceRevision_ = appearanceRevision_;
-        appearanceWatcher_.setFuture(QtConcurrent::run(adjustImage, preview_, appearance));
+        const auto revision = appearanceRevision_;
+        const bool useCached = filteredPreview_ && sameFilter(filteredPreview_->filter, appearance.filter);
+        const bool needsFilter = appearance.filter.kind != ImageFilter::None && !useCached;
+        const auto& source = useCached ? filteredPreview_->image : preview_;
+        activeFilter_ = appearance.filter;
+        appearanceCanceled_ = std::make_shared<std::atomic_bool>(false);
+        appearanceWatcher_ = new QFutureWatcher<ProcessedImage>(this);
+        connect(appearanceWatcher_, &QFutureWatcher<ProcessedImage>::finished, this,
+                [this, appearance, revision, needsFilter] {
+                    finishAppearanceUpdate(appearance, revision, needsFilter);
+                });
+        appearanceWatcher_->setFuture(QtConcurrent::run(processImage, source, appearance,
+                                                        needsFilter, appearanceCanceled_));
     }
 
-    void finishAppearanceUpdate()
+    void finishAppearanceUpdate(Appearance appearance, quint64 revision, bool needsFilter)
     {
-        QImage adjusted;
+        auto* watcher = std::exchange(appearanceWatcher_, nullptr);
+        watcher->deleteLater();
+        appearanceCanceled_.reset();
+
+        ProcessedImage processed;
         try {
-            adjusted = appearanceWatcher_.future().takeResult();
+            processed = watcher->future().takeResult();
         } catch (const QException&) {
-            // Handle a failed background computation like a failed image allocation.
+            // A failed background task leaves no preview to display.
         }
 
-        const bool current = activeAppearanceRevision_ == appearanceRevision_;
-        activeAppearanceRevision_.reset();
+        const bool current = revision == appearanceRevision_;
+        const bool filterStillNeeded = pendingAppearance_
+            && sameFilter(appearance.filter, pendingAppearance_->filter);
+        if (needsFilter && !processed.filtered.isNull() && (current || filterStillNeeded)) {
+            filteredPreview_ = FilteredPreview{appearance.filter, std::move(processed.filtered)};
+        }
+
         if (!current) {
-            adjusted = {};
+            processed = {};
             startAppearanceUpdate();
             return;
         }
 
-        if (adjusted.isNull()) {
-            setAppearance(0, 0);
+        if (processed.display.isNull()) {
+            setAppearance({});
             emit appearanceFailed();
             return;
         }
 
-        adjustedPreview_ = std::move(adjusted);
+        adjustedPreview_ = std::move(processed.display);
         update();
     }
 
@@ -354,6 +460,9 @@ private:
 
     double imageScale() const
     {
+        if (preview_.isNull()) {
+            return 0;
+        }
         return zoom_ * std::min(static_cast<double>(width()) / preview_.width(),
                                static_cast<double>(height()) / preview_.height());
     }
@@ -366,6 +475,9 @@ private:
     void clampImageCenter()
     {
         const double scale = imageScale();
+        if (scale <= 0) {
+            return;
+        }
         const double halfWidth = std::min(width() / (2 * scale), preview_.width() / 2.0);
         const double halfHeight = std::min(height() / (2 * scale), preview_.height() / 2.0);
         imageCenter_.setX(std::clamp(imageCenter_.x(), halfWidth, preview_.width() - halfWidth));
@@ -388,10 +500,13 @@ private:
     QStatusBar& status_;
     QImage preview_;
     QImage adjustedPreview_;
-    QFutureWatcher<QImage> appearanceWatcher_;
+    bool showOriginal_ = false;
+    QFutureWatcher<ProcessedImage>* appearanceWatcher_ = nullptr;
+    FilterSettings activeFilter_;
+    std::shared_ptr<std::atomic_bool> appearanceCanceled_;
     std::optional<Appearance> pendingAppearance_;
+    std::optional<FilteredPreview> filteredPreview_;
     quint64 appearanceRevision_ = 0;
-    std::optional<quint64> activeAppearanceRevision_;
     std::vector<sonoview::CalibrationRegion> calibration_;
     QImageIOHandler::Transformations orientation_;
     double zoom_ = 1.0;
@@ -403,10 +518,8 @@ private:
 
 }  // namespace
 
-int main(int argc, char** argv)
+void sonoview::configureViewer(QMainWindow& window, const QString& initialPath)
 {
-    QApplication app(argc, argv);
-    QMainWindow window;
     window.setWindowTitle("SonoView");
     window.resize(1120, 780);
 
@@ -440,36 +553,98 @@ int main(int argc, char** argv)
     auto* restore = toolbar->addAction(QObject::tr("Restore original"));
     restore->setEnabled(false);
 
-    const auto resetAppearanceControls = [&] {
+    window.addToolBarBreak();
+    auto* filters = window.addToolBar(QObject::tr("Image filters"));
+    filters->setMovable(false);
+    auto* filterLabel = new QLabel(QObject::tr("&Filter"), filters);
+    auto* filter = new QComboBox(filters);
+    filterLabel->setBuddy(filter);
+    filter->addItem(QObject::tr("None"), static_cast<int>(ImageFilter::None));
+    filter->addItem(QObject::tr("Gaussian"), static_cast<int>(ImageFilter::Gaussian));
+    filter->addItem(QObject::tr("Median (C++)"), static_cast<int>(ImageFilter::Median));
+    filter->addItem(QObject::tr("Median (OpenCV)"), static_cast<int>(ImageFilter::OpenCvMedian));
+    filter->addItem(QObject::tr("Bilateral"), static_cast<int>(ImageFilter::Bilateral));
+    filter->setEnabled(false);
+    filters->addWidget(filterLabel);
+    filters->addWidget(filter);
+
+    auto* kernelLabel = new QLabel(QObject::tr("&Kernel size"), filters);
+    auto* kernel = new QComboBox(filters);
+    kernelLabel->setBuddy(kernel);
+    kernel->addItem("3 x 3", 3);
+    kernel->addItem("5 x 5", 5);
+    kernel->setEnabled(false);
+    filters->addWidget(kernelLabel);
+    filters->addWidget(kernel);
+
+    auto* sigmaLabel = new QLabel(QObject::tr("Color &sigma"), filters);
+    auto* colorSigma = new QSpinBox(filters);
+    sigmaLabel->setBuddy(colorSigma);
+    colorSigma->setRange(1, 255);
+    colorSigma->setValue(FilterSettings{}.colorSigma);
+    colorSigma->setEnabled(false);
+    filters->addWidget(sigmaLabel);
+    filters->addWidget(colorSigma);
+    auto* compare = filters->addAction(QObject::tr("Show original"));
+    compare->setCheckable(true);
+    compare->setEnabled(false);
+
+    const auto resetAppearanceControls = [brightness, contrast, filter, kernel, colorSigma, compare, restore] {
         const QSignalBlocker blockBrightness(brightness);
         const QSignalBlocker blockContrast(contrast);
+        const QSignalBlocker blockFilter(filter);
+        const QSignalBlocker blockKernel(kernel);
+        const QSignalBlocker blockSigma(colorSigma);
         brightness->setValue(0);
         contrast->setValue(0);
+        filter->setCurrentIndex(0);
+        kernel->setCurrentIndex(0);
+        colorSigma->setValue(FilterSettings{}.colorSigma);
+        kernel->setEnabled(false);
+        colorSigma->setEnabled(false);
+        compare->setChecked(false);
+        compare->setEnabled(false);
         restore->setEnabled(false);
     };
-    const auto updateAppearance = [&] {
-        view->setAppearance(brightness->value(), contrast->value());
-        restore->setEnabled(brightness->value() != 0 || contrast->value() != 0);
+    const auto updateAppearance = [view, brightness, contrast, filter, kernel, colorSigma, compare, restore] {
+        const auto kind = static_cast<ImageFilter>(filter->currentData().toInt());
+        kernel->setEnabled(kind != ImageFilter::None);
+        colorSigma->setEnabled(kind == ImageFilter::Bilateral);
+        const Appearance appearance{brightness->value(), contrast->value(),
+                                    {kind, kernel->currentData().toInt(), colorSigma->value()}};
+        view->setAppearance(appearance);
+        const bool adjusted = !appearance.isOriginal();
+        if (!adjusted) {
+            compare->setChecked(false);
+        }
+        compare->setEnabled(adjusted);
+        restore->setEnabled(adjusted);
     };
     QObject::connect(brightness, &QSlider::valueChanged, &window, updateAppearance);
     QObject::connect(contrast, &QSlider::valueChanged, &window, updateAppearance);
-    QObject::connect(restore, &QAction::triggered, &window, [&] {
-        view->setAppearance(0, 0);
+    QObject::connect(filter, &QComboBox::currentIndexChanged, &window, updateAppearance);
+    QObject::connect(kernel, &QComboBox::currentIndexChanged, &window, updateAppearance);
+    QObject::connect(colorSigma, &QSpinBox::valueChanged, &window, updateAppearance);
+    QObject::connect(compare, &QAction::toggled, view, &ImageView::showOriginal);
+    QObject::connect(restore, &QAction::triggered, &window, [view, resetAppearanceControls] {
+        view->setAppearance({});
         resetAppearanceControls();
     });
-    QObject::connect(view, &ImageView::appearanceFailed, &window, [&] {
+    QObject::connect(view, &ImageView::appearanceFailed, &window, [&window, resetAppearanceControls] {
         resetAppearanceControls();
-        QMessageBox::warning(&window, QObject::tr("Cannot adjust image"),
-                             QObject::tr("Cannot allocate the adjusted image preview."));
+        QMessageBox::warning(&window, QObject::tr("Cannot process image"),
+                             QObject::tr("The image could not be processed with the current settings."));
     });
 
-    const auto openFile = [&](const QString& path) {
+    const auto openFile = [&window, view, fit, clear, brightness, contrast, filter,
+                           resetAppearanceControls](const QString& path) {
         try {
             view->open(path);
             fit->setEnabled(true);
             clear->setEnabled(true);
             brightness->setEnabled(true);
             contrast->setEnabled(true);
+            filter->setEnabled(true);
             resetAppearanceControls();
         } catch (const sonoview::UnsupportedDicom& error) {
             QMessageBox::warning(&window, QObject::tr("Unsupported DICOM format"),
@@ -479,7 +654,7 @@ int main(int argc, char** argv)
                                  QString::fromUtf8(error.what()));
         }
     };
-    QObject::connect(open, &QAction::triggered, &window, [&] {
+    QObject::connect(open, &QAction::triggered, &window, [&window, openFile] {
         const auto path = QFileDialog::getOpenFileName(
             &window, QObject::tr("Open image"), {},
             QObject::tr("Images (*.dcm *.dicom *.png *.jpg *.jpeg);;All files (*)"));
@@ -490,12 +665,9 @@ int main(int argc, char** argv)
     QObject::connect(fit, &QAction::triggered, view, &ImageView::fitImage);
     QObject::connect(clear, &QAction::triggered, view, &ImageView::clearMeasurement);
 
-    window.show();
-    const auto args = app.arguments();
-    if (args.size() > 1) {
-        openFile(args.at(1));
+    if (!initialPath.isEmpty()) {
+        QTimer::singleShot(0, &window, [openFile, initialPath] { openFile(initialPath); });
     }
-    return app.exec();
 }
 
 #include "viewer.moc"
