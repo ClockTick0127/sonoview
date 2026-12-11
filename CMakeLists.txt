@@ -37,8 +37,10 @@ if(SONOVIEW_BUILD_VIEWER)
         target_link_libraries(sonoview-viewer-tests PRIVATE
             sonoview_core sonoview_filters DCMTK::dcmdata Qt6::Concurrent Qt6::Test Qt6::Widgets)
 
-        foreach(test_case IN ITEMS fileLoading jpegOrientation navigationMeasurements measurementBoundaries
-                                   restoreOriginal filterAlgorithms medianEquivalence filterWorkflow)
+        foreach(test_case IN ITEMS fileLoading latestImageLoad imageLoadWhileFiltering jpegOrientation
+                                   navigationMeasurements measurementBoundaries restoreOriginal filterAlgorithms
+                                   highDepthBilateralTransparency
+                                   medianEquivalence filterWorkflow)
             add_test(NAME sonoview.viewer.${test_case} COMMAND sonoview-viewer-tests ${test_case})
             set_tests_properties(sonoview.viewer.${test_case} PROPERTIES
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"

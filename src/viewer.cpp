@@ -5,6 +5,7 @@
 
 #include <QAction>
 #include <QComboBox>
+#include <QCoreApplication>
 #include <QException>
 #include <QFileDialog>
 #include <QFutureWatcher>
@@ -20,6 +21,7 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QThreadPool>
 #include <QTimer>
 #include <QToolBar>
 #include <QWheelEvent>
@@ -32,6 +34,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -125,19 +128,103 @@ struct ProcessedImage {
     QImage display;
 };
 
-ProcessedImage processImage(const QImage& source, Appearance appearance, bool needsFilter,
-                            const std::shared_ptr<std::atomic_bool>& canceled)
+class AppearanceJob {
+public:
+    explicit AppearanceJob(const QImage& source) : source_(source) {}
+
+    QImage takeSource()
+    {
+        const std::lock_guard lock(mutex_);
+        return std::exchange(source_, QImage{});
+    }
+
+    void cancel()
+    {
+        canceled_.store(true, std::memory_order_relaxed);
+        // Release the image even if the task is still waiting for a worker.
+        const std::lock_guard lock(mutex_);
+        source_ = {};
+    }
+
+    const std::atomic_bool& canceled() const { return canceled_; }
+
+private:
+    std::mutex mutex_;
+    QImage source_;
+    std::atomic_bool canceled_{false};
+};
+
+ProcessedImage processImage(const std::shared_ptr<AppearanceJob>& job, Appearance appearance,
+                            bool needsFilter)
 {
-    if (canceled->load(std::memory_order_relaxed)) {
+    const auto source = job->takeSource();
+    const auto& canceled = job->canceled();
+    if (source.isNull() || canceled.load(std::memory_order_relaxed)) {
         return {};
     }
 
-    const auto filtered = needsFilter ? sonoview::applyFilter(source, appearance.filter, canceled.get())
+    const auto filtered = needsFilter ? sonoview::applyFilter(source, appearance.filter, &canceled)
                                       : source;
     if (filtered.isNull() || (appearance.brightness == 0 && appearance.contrast == 0)) {
         return {filtered, filtered};
     }
-    return {filtered, adjustImage(filtered, appearance, *canceled)};
+    return {filtered, adjustImage(filtered, appearance, canceled)};
+}
+
+struct ImageLoadResult {
+    QImage preview;
+    std::vector<sonoview::CalibrationRegion> calibration;
+    QImageIOHandler::Transformations orientation;
+    QString error;
+    bool unsupportedDicom = false;
+};
+
+QThreadPool* imageLoadPool()
+{
+    auto* app = QCoreApplication::instance();
+    auto* pool = app->findChild<QThreadPool*>("sonoviewImageLoadPool", Qt::FindDirectChildrenOnly);
+    if (!pool) {
+        pool = new QThreadPool(app);
+        pool->setObjectName("sonoviewImageLoadPool");
+        pool->setMaxThreadCount(1);
+        QObject::connect(app, &QCoreApplication::aboutToQuit, pool, [pool] { pool->waitForDone(); });
+    }
+    return pool;
+}
+
+ImageLoadResult loadImage(const QString& path)
+{
+    ImageLoadResult result;
+    try {
+        QImageReader reader(path);
+        reader.setDecideFormatFromContent(true);
+        const auto format = reader.format();
+        if (format == "png" || format == "jpeg") {
+            result.orientation = reader.transformation();
+            reader.setAutoTransform(true);
+            result.preview = reader.read();
+            if (result.preview.isNull()) {
+                throw std::runtime_error(reader.errorString().toStdString());
+            }
+        } else {
+            auto image = sonoview::readDicom(path.toStdWString());
+            result.preview = QImage(image.width, image.height, QImage::Format_Grayscale8);
+            if (result.preview.isNull()) {
+                throw std::runtime_error("Cannot allocate the image preview.");
+            }
+            for (int y = 0; y < image.height; ++y) {
+                const auto offset = static_cast<std::size_t>(y) * image.width;
+                std::memcpy(result.preview.scanLine(y), image.pixels.data() + offset, image.width);
+            }
+            result.calibration = std::move(image.calibration);
+        }
+    } catch (const sonoview::UnsupportedDicom& error) {
+        result.error = QString::fromUtf8(error.what());
+        result.unsupportedDicom = true;
+    } catch (const std::exception& error) {
+        result.error = QString::fromUtf8(error.what());
+    }
+    return result;
 }
 
 class ImageView : public QWidget {
@@ -145,9 +232,13 @@ class ImageView : public QWidget {
 
 public:
     ImageView(QStatusBar& status, QWidget* parent)
-        : QWidget(parent), status_(status)
+        : QWidget(parent), status_(status), loadingIndicator_(new QLabel(tr("Loading image..."), &status))
     {
         setMinimumSize(400, 300);
+        loadingIndicator_->setObjectName("imageLoadingIndicator");
+        status_.addPermanentWidget(loadingIndicator_);
+        loadingIndicator_->hide();
+        connect(&loadWatcher_, &QFutureWatcher<ImageLoadResult>::finished, this, &ImageView::finishImageLoad);
     }
 
     ~ImageView() override
@@ -157,37 +248,11 @@ public:
 
     void open(const QString& path)
     {
-        QImage preview;
-        std::vector<sonoview::CalibrationRegion> calibration;
-        QImageIOHandler::Transformations orientation;
-        QImageReader reader(path);
-        reader.setDecideFormatFromContent(true);
-        const auto format = reader.format();
-        if (format == "png" || format == "jpeg") {
-            orientation = reader.transformation();
-            reader.setAutoTransform(true);
-            preview = reader.read();
-            if (preview.isNull()) {
-                throw std::runtime_error(reader.errorString().toStdString());
-            }
-        } else {
-            auto image = sonoview::readDicom(path.toStdWString());
-            preview = QImage(image.width, image.height, QImage::Format_Grayscale8);
-            if (preview.isNull()) {
-                throw std::runtime_error("Cannot allocate the image preview.");
-            }
-            for (int y = 0; y < image.height; ++y) {
-                const auto offset = static_cast<std::size_t>(y) * image.width;
-                std::memcpy(preview.scanLine(y), image.pixels.data() + offset, image.width);
-            }
-            calibration = std::move(image.calibration);
+        pendingImagePath_ = path;
+        loadingIndicator_->show();
+        if (!loadingImage_) {
+            startImageLoad();
         }
-        preview_ = std::move(preview);
-        calibration_ = std::move(calibration);
-        orientation_ = orientation;
-        setAppearance({});
-        fitImage();
-        clearMeasurement();
     }
 
     void setAppearance(Appearance appearance)
@@ -236,6 +301,8 @@ public:
 
 signals:
     void appearanceFailed();
+    void imageOpened();
+    void imageOpenFailed(const QString& error, bool unsupportedDicom);
 
 protected:
     void paintEvent(QPaintEvent*) override
@@ -369,14 +436,52 @@ protected:
     }
 
 private:
+    void startImageLoad()
+    {
+        const auto path = std::exchange(pendingImagePath_, {});
+        loadingImage_ = true;
+        loadWatcher_.setFuture(QtConcurrent::run(imageLoadPool(), loadImage, path));
+    }
+
+    void finishImageLoad()
+    {
+        // Decoders finish independently of the UI. Keep a single waiting path, always the latest.
+        if (!pendingImagePath_.isEmpty()) {
+            startImageLoad();
+            return;
+        }
+
+        loadingImage_ = false;
+        loadingIndicator_->hide();
+        ImageLoadResult result;
+        try {
+            result = loadWatcher_.future().takeResult();
+        } catch (const QException&) {
+            result.error = tr("The image could not be loaded.");
+        }
+        if (!result.error.isEmpty() || result.preview.isNull()) {
+            emit imageOpenFailed(result.error.isEmpty() ? tr("The image could not be loaded.") : result.error,
+                                 result.unsupportedDicom);
+            return;
+        }
+
+        preview_ = std::move(result.preview);
+        calibration_ = std::move(result.calibration);
+        orientation_ = result.orientation;
+        setAppearance({});
+        fitImage();
+        clearMeasurement();
+        emit imageOpened();
+    }
+
     void abandonAppearanceUpdate()
     {
         if (appearanceWatcher_) {
-            appearanceCanceled_->store(true, std::memory_order_relaxed);
+            appearanceJob_->cancel();
             appearanceWatcher_->disconnect(this);
             appearanceWatcher_->deleteLater();
             appearanceWatcher_ = nullptr;
-            appearanceCanceled_.reset();
+            appearanceJob_.reset();
         }
     }
 
@@ -393,21 +498,21 @@ private:
         const bool needsFilter = appearance.filter.kind != ImageFilter::None && !useCached;
         const auto& source = useCached ? filteredPreview_->image : preview_;
         activeFilter_ = appearance.filter;
-        appearanceCanceled_ = std::make_shared<std::atomic_bool>(false);
+        appearanceJob_ = std::make_shared<AppearanceJob>(source);
         appearanceWatcher_ = new QFutureWatcher<ProcessedImage>(this);
         connect(appearanceWatcher_, &QFutureWatcher<ProcessedImage>::finished, this,
                 [this, appearance, revision, needsFilter] {
                     finishAppearanceUpdate(appearance, revision, needsFilter);
                 });
-        appearanceWatcher_->setFuture(QtConcurrent::run(processImage, source, appearance,
-                                                        needsFilter, appearanceCanceled_));
+        appearanceWatcher_->setFuture(QtConcurrent::run(processImage, appearanceJob_, appearance,
+                                                        needsFilter));
     }
 
     void finishAppearanceUpdate(Appearance appearance, quint64 revision, bool needsFilter)
     {
         auto* watcher = std::exchange(appearanceWatcher_, nullptr);
         watcher->deleteLater();
-        appearanceCanceled_.reset();
+        appearanceJob_.reset();
 
         ProcessedImage processed;
         try {
@@ -498,12 +603,16 @@ private:
     }
 
     QStatusBar& status_;
+    QLabel* loadingIndicator_;
+    QFutureWatcher<ImageLoadResult> loadWatcher_;
+    QString pendingImagePath_;
+    bool loadingImage_ = false;
     QImage preview_;
     QImage adjustedPreview_;
     bool showOriginal_ = false;
     QFutureWatcher<ProcessedImage>* appearanceWatcher_ = nullptr;
     FilterSettings activeFilter_;
-    std::shared_ptr<std::atomic_bool> appearanceCanceled_;
+    std::shared_ptr<AppearanceJob> appearanceJob_;
     std::optional<Appearance> pendingAppearance_;
     std::optional<FilteredPreview> filteredPreview_;
     quint64 appearanceRevision_ = 0;
@@ -636,24 +745,22 @@ void sonoview::configureViewer(QMainWindow& window, const QString& initialPath)
                              QObject::tr("The image could not be processed with the current settings."));
     });
 
-    const auto openFile = [&window, view, fit, clear, brightness, contrast, filter,
-                           resetAppearanceControls](const QString& path) {
-        try {
-            view->open(path);
-            fit->setEnabled(true);
-            clear->setEnabled(true);
-            brightness->setEnabled(true);
-            contrast->setEnabled(true);
-            filter->setEnabled(true);
-            resetAppearanceControls();
-        } catch (const sonoview::UnsupportedDicom& error) {
-            QMessageBox::warning(&window, QObject::tr("Unsupported DICOM format"),
-                                 QString::fromUtf8(error.what()));
-        } catch (const std::exception& error) {
-            QMessageBox::warning(&window, QObject::tr("Cannot open image"),
-                                 QString::fromUtf8(error.what()));
-        }
-    };
+    QObject::connect(view, &ImageView::imageOpened, &window,
+                     [fit, clear, brightness, contrast, filter, resetAppearanceControls] {
+        fit->setEnabled(true);
+        clear->setEnabled(true);
+        brightness->setEnabled(true);
+        contrast->setEnabled(true);
+        filter->setEnabled(true);
+        resetAppearanceControls();
+    });
+    QObject::connect(view, &ImageView::imageOpenFailed, &window,
+                     [&window](const QString& error, bool unsupportedDicom) {
+        const auto title = unsupportedDicom ? QObject::tr("Unsupported DICOM format")
+                                            : QObject::tr("Cannot open image");
+        QMessageBox::warning(&window, title, error);
+    });
+    const auto openFile = [view](const QString& path) { view->open(path); };
     QObject::connect(open, &QAction::triggered, &window, [&window, openFile] {
         const auto path = QFileDialog::getOpenFileName(
             &window, QObject::tr("Open image"), {},

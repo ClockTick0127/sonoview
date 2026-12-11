@@ -7,7 +7,13 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
+
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define SONOVIEW_MEDIAN_SSE2
+#endif
 
 namespace sonoview {
 namespace {
@@ -17,6 +23,141 @@ bool isCanceled(const std::atomic_bool* canceled)
     return canceled && canceled->load(std::memory_order_relaxed);
 }
 
+#ifdef SONOVIEW_MEDIAN_SSE2
+template<int Size>
+struct MedianNetwork {
+    struct Comparison {
+        int low = 0;
+        int high = 0;
+        bool writeLow = false;
+        bool writeHigh = false;
+    };
+
+    std::array<Comparison, Size * 16> comparisons{};
+    int count = 0;
+
+    constexpr MedianNetwork()
+    {
+        int paddedSize = 1;
+        while (paddedSize < Size) {
+            paddedSize *= 2;
+        }
+        sort(0, paddedSize);
+
+        // Work backward from the middle output, keeping only the comparisons it depends on.
+        std::array<bool, Size> needed{};
+        needed[Size / 2] = true;
+        int firstUsed = count;
+        for (int index = count - 1; index >= 0; --index) {
+            auto step = comparisons[index];
+            step.writeLow = needed[step.low];
+            step.writeHigh = needed[step.high];
+            if (step.writeLow || step.writeHigh) {
+                comparisons[--firstUsed] = step;
+                needed[step.low] = true;
+                needed[step.high] = true;
+            }
+        }
+        count -= firstUsed;
+        for (int index = 0; index < count; ++index) {
+            comparisons[index] = comparisons[firstUsed + index];
+        }
+    }
+
+private:
+    constexpr void sort(int start, int length)
+    {
+        if (length > 1) {
+            sort(start, length / 2);
+            sort(start + length / 2, length / 2);
+            merge(start, length, 1);
+        }
+    }
+
+    // Batcher's odd-even merge compares only ascending pairs.
+    constexpr void merge(int start, int length, int stride)
+    {
+        const int doubleStride = stride * 2;
+        if (doubleStride < length) {
+            merge(start, length, doubleStride);
+            merge(start + stride, length, doubleStride);
+            for (int index = start + stride; index + stride < start + length; index += doubleStride) {
+                compare(index, index + stride);
+            }
+        } else {
+            compare(start, start + stride);
+        }
+    }
+
+    constexpr void compare(int low, int high)
+    {
+        // A comparison against a trailing padding value of 255 leaves the real samples in place.
+        if (high < Size) {
+            comparisons[count++] = {low, high};
+        }
+    }
+};
+
+template<int Size>
+constexpr MedianNetwork<Size> medianNetwork;
+
+template<int Size, std::size_t... Steps>
+__m128i selectMedian(__m128i (&samples)[Size], std::index_sequence<Steps...>)
+{
+    ([&] {
+        constexpr auto step = medianNetwork<Size>.comparisons[Steps];
+        const auto low = samples[step.low];
+        const auto high = samples[step.high];
+        if constexpr (step.writeLow) {
+            samples[step.low] = _mm_min_epu8(low, high);
+        }
+        if constexpr (step.writeHigh) {
+            samples[step.high] = _mm_max_epu8(low, high);
+        }
+    }(), ...);
+    return samples[Size / 2];
+}
+
+template<int Kernel>
+void median8Rows(const cv::Mat& padded, cv::Mat& output, const std::atomic_bool* canceled)
+{
+    constexpr int area = Kernel * Kernel;
+    constexpr int lanes = 16;
+    const int channels = output.channels();
+    const int rowLength = output.cols * channels;
+    for (int y = 0; y < output.rows && !isCanceled(canceled); ++y) {
+        std::array<const quint8*, Kernel> rows;
+        for (int dy = 0; dy < Kernel; ++dy) {
+            rows[dy] = padded.ptr<quint8>(y + dy);
+        }
+        auto* destination = output.ptr<quint8>(y);
+        int position = 0;
+        for (; position <= rowLength - lanes; position += lanes) {
+            __m128i samples[area];
+            for (int dy = 0; dy < Kernel; ++dy) {
+                for (int dx = 0; dx < Kernel; ++dx) {
+                    const auto* sample = rows[dy] + position + dx * channels;
+                    samples[dy * Kernel + dx] = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sample));
+                }
+            }
+            const auto median = selectMedian<area>(samples, std::make_index_sequence<medianNetwork<area>.count>{});
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(destination + position), median);
+        }
+        for (; position < rowLength; ++position) {
+            std::array<quint8, area> samples;
+            for (int dy = 0; dy < Kernel; ++dy) {
+                for (int dx = 0; dx < Kernel; ++dx) {
+                    samples[dy * Kernel + dx] = rows[dy][position + dx * channels];
+                }
+            }
+            const auto middle = samples.begin() + area / 2;
+            std::nth_element(samples.begin(), middle, samples.end());
+            destination[position] = *middle;
+        }
+    }
+}
+#endif
+
 template<typename Channel>
 cv::Mat medianFilter(const cv::Mat& input, int kernelSize, const std::atomic_bool* canceled)
 {
@@ -24,6 +165,17 @@ cv::Mat medianFilter(const cv::Mat& input, int kernelSize, const std::atomic_boo
     cv::Mat padded;
     cv::copyMakeBorder(input, padded, radius, radius, radius, radius, cv::BORDER_REPLICATE);
     cv::Mat output(input.size(), input.type());
+
+#ifdef SONOVIEW_MEDIAN_SSE2
+    if constexpr (std::is_same_v<Channel, quint8>) {
+        if (kernelSize == 3) {
+            median8Rows<3>(padded, output, canceled);
+        } else {
+            median8Rows<5>(padded, output, canceled);
+        }
+        return output;
+    }
+#endif
 
     const int channels = input.channels();
     std::array<Channel, 25> neighborhood;
@@ -217,13 +369,24 @@ cv::Mat filterPixels(const cv::Mat& pixels, FilterSettings settings, const std::
         return result;
     case ImageFilter::Bilateral:
         if (pixels.depth() == CV_16U) {
-            // Keep the 16-bit samples while using the same sigma scale as 8-bit images.
-            constexpr double scale = 255.0 / 65535.0;
+            constexpr auto maximum = std::numeric_limits<quint16>::max();
+            constexpr double scale = 255.0 / maximum;
+            const int radius = settings.kernelSize / 2;
+            cv::Mat padded;
+            cv::copyMakeBorder(pixels, padded, radius + 1, radius, radius, radius,
+                               cv::BORDER_REFLECT_101);
+            // Fix OpenCV's color lookup range using samples beyond every output neighborhood.
+            padded(cv::Rect(0, 0, 1, 1)).setTo(cv::Scalar::all(0));
+            padded(cv::Rect(1, 0, 1, 1)).setTo(cv::Scalar::all(maximum));
             cv::Mat floating;
-            pixels.convertTo(floating, CV_32F, scale);
+            padded.convertTo(floating, CV_32F, scale);
+            padded.release();
             cv::bilateralFilter(floating, result, settings.kernelSize, settings.colorSigma,
                                 settings.kernelSize / 2.0);
-            result.convertTo(result, pixels.type(), 1.0 / scale);
+            cv::Mat output;
+            result(cv::Rect(radius, radius + 1, pixels.cols, pixels.rows))
+                .convertTo(output, pixels.type(), 1.0 / scale);
+            return output;
         } else {
             cv::bilateralFilter(pixels, result, settings.kernelSize, settings.colorSigma,
                                 settings.kernelSize / 2.0);
@@ -278,12 +441,6 @@ QImage applyFilter(const QImage& source, FilterSettings settings, const std::ato
             const int maximum = highDepth ? std::numeric_limits<quint16>::max()
                                           : std::numeric_limits<quint8>::max();
             mask = transparencyNeighborhood(alpha, settings, maximum);
-            if (highDepth && settings.kind == ImageFilter::Bilateral) {
-                // The floating-point bilateral filter uses the image-wide RGB range.
-                cv::Mat invisible;
-                cv::compare(alpha, cv::Scalar(0), invisible, cv::CMP_EQ);
-                colors.setTo(cv::Scalar::all(0), invisible);
-            }
         }
         if (isCanceled(canceled)) {
             return {};

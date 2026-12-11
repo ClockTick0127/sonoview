@@ -16,6 +16,8 @@
 #include <QLabel>
 #include <QMainWindow>
 #include <QMessageBox>
+#include <QSemaphore>
+#include <QSignalSpy>
 #include <QMouseEvent>
 #include <QSlider>
 #include <QSpinBox>
@@ -29,6 +31,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <vector>
 
@@ -129,10 +132,11 @@ void showViewer(QMainWindow& window, QSize viewport = {imageWidth, imageHeight})
     QCoreApplication::processEvents();
 }
 
-bool openImage(QMainWindow& window, const QString& path)
+bool openImage(QMainWindow& window, const QString& path, bool waitForLoad = true)
 {
     auto* open = findAction(window, "Open image");
-    if (!open) {
+    const auto* indicator = window.statusBar()->findChild<QLabel*>("imageLoadingIndicator");
+    if (!open || !indicator) {
         return false;
     }
 
@@ -160,6 +164,11 @@ bool openImage(QMainWindow& window, const QString& path)
     picker.start(10);
     timeout.start(5000);
     open->trigger();
+    if (waitForLoad && selected) {
+        if (!QTest::qWaitFor([&] { return !selected || indicator->isHidden(); }, 5000)) {
+            return false;
+        }
+    }
     return selected && timeout.isActive();
 }
 
@@ -186,6 +195,33 @@ QString measure(QMainWindow& window, QPointF first, QPointF second)
     return window.statusBar()->currentMessage();
 }
 
+class BlockingThreadPool {
+public:
+    explicit BlockingThreadPool(QThreadPool& pool)
+        : pool_(pool), maximum_(pool.maxThreadCount()), gate_(std::make_shared<QSemaphore>())
+    {
+        pool_.setMaxThreadCount(1);
+        pool_.start([gate = gate_] { gate->acquire(); });
+    }
+
+    ~BlockingThreadPool() { release(); }
+
+    void release()
+    {
+        if (gate_) {
+            gate_->release();
+            gate_.reset();
+            pool_.setMaxThreadCount(maximum_);
+        }
+    }
+
+private:
+    Q_DISABLE_COPY(BlockingThreadPool)
+    QThreadPool& pool_;
+    int maximum_;
+    std::shared_ptr<QSemaphore> gate_;
+};
+
 const QString insideDistance = "Distance  2.873 mm    |    (100, 200) to (110, 210)";
 const QString outsideDistance = "Distance  14.142 px    |    (1, 200) to (11, 210)";
 const QString rasterDistance = "Distance  14.142 px    |    (100, 200) to (110, 210)";
@@ -199,6 +235,9 @@ private slots:
     void initTestCase();
     void fileLoading_data();
     void fileLoading();
+    void latestImageLoad_data();
+    void latestImageLoad();
+    void imageLoadWhileFiltering();
     void jpegOrientation_data();
     void jpegOrientation();
     void navigationMeasurements();
@@ -206,6 +245,7 @@ private slots:
     void restoreOriginal_data();
     void restoreOriginal();
     void filterAlgorithms();
+    void highDepthBilateralTransparency();
     void medianEquivalence_data();
     void medianEquivalence();
     void filterWorkflow_data();
@@ -261,6 +301,98 @@ void ViewerTest::fileLoading()
     QVERIFY(std::abs(pixel.red() - expectedColor.red()) <= 3);
     QVERIFY(std::abs(pixel.green() - expectedColor.green()) <= 3);
     QVERIFY(std::abs(pixel.blue() - expectedColor.blue()) <= 3);
+}
+
+void ViewerTest::latestImageLoad_data()
+{
+    QTest::addColumn<bool>("obsoleteFails");
+    QTest::newRow("superseded image") << false;
+    QTest::newRow("superseded error") << true;
+}
+
+void ViewerTest::latestImageLoad()
+{
+    QFETCH(bool, obsoleteFails);
+    QMainWindow window;
+    showViewer(window);
+    QVERIFY(openImage(window, fixtures_.filePath("ultrasound.dcm")));
+    const auto first = pixelCenter({100, 200});
+    const auto second = pixelCenter({110, 210});
+    QCOMPARE(measure(window, first, second), insideDistance);
+    const auto previous = window.centralWidget()->grab().toImage();
+
+    const auto invalidPath = fixtures_.filePath("broken.jpg");
+    QFile invalid(invalidPath);
+    QVERIFY(invalid.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QCOMPARE(invalid.write("not an image"), qint64(12));
+    invalid.close();
+
+    auto* pool = qApp->findChild<QThreadPool*>("sonoviewImageLoadPool", Qt::FindDirectChildrenOnly);
+    QVERIFY(pool);
+    QVERIFY(pool->waitForDone(5000));
+    BlockingThreadPool blocker(*pool);
+
+    QSignalSpy opened(window.centralWidget(), SIGNAL(imageOpened()));
+    QVERIFY(opened.isValid());
+    QSignalSpy failed(window.centralWidget(), SIGNAL(imageOpenFailed(QString,bool)));
+    QVERIFY(failed.isValid());
+    // Close any warning so that a leaked superseded error fails the test instead of blocking it.
+    QTimer warnings;
+    QObject::connect(&warnings, &QTimer::timeout, &window, [] {
+        if (auto* warning = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            warning->reject();
+        }
+    });
+
+    const auto obsolete = obsoleteFails ? invalidPath : fixtures_.filePath("raster.jpg");
+    QVERIFY(openImage(window, obsolete, false));
+    QVERIFY(openImage(window, fixtures_.filePath("raster.png"), false));
+    auto* indicator = window.statusBar()->findChild<QLabel*>("imageLoadingIndicator");
+    QVERIFY(indicator && !indicator->isHidden());
+    QCOMPARE(window.centralWidget()->grab().toImage(), previous);
+    QCOMPARE(window.statusBar()->currentMessage(), insideDistance);
+
+    warnings.start(10);
+    blocker.release();
+    QTRY_VERIFY_WITH_TIMEOUT(indicator->isHidden(), 5000);
+    QVERIFY(pool->waitForDone(5000));
+    QCoreApplication::processEvents();
+    QCOMPARE(opened.count(), 1);
+    QCOMPARE(failed.count(), 0);
+    QCOMPARE(window.centralWidget()->grab().toImage().pixelColor(500, 100), rasterColor);
+    QCOMPARE(measure(window, first, second), rasterDistance);
+    warnings.stop();
+
+    const auto lastImage = window.centralWidget()->grab().toImage();
+    QVERIFY(!openImage(window, invalidPath));
+    QCOMPARE(failed.count(), 1);
+    QCOMPARE(opened.count(), 1);
+    QCOMPARE(window.centralWidget()->grab().toImage(), lastImage);
+    QCOMPARE(window.statusBar()->currentMessage(), rasterDistance);
+}
+
+void ViewerTest::imageLoadWhileFiltering()
+{
+    QMainWindow window;
+    showViewer(window);
+    QVERIFY(openImage(window, fixtures_.filePath("ultrasound.dcm")));
+    auto* brightness = findSlider(window, "&Brightness");
+    QVERIFY(brightness);
+
+    auto* appearancePool = QThreadPool::globalInstance();
+    QVERIFY(appearancePool->waitForDone(5000));
+    BlockingThreadPool blocker(*appearancePool);
+    brightness->setValue(50);
+
+    QVERIFY(openImage(window, fixtures_.filePath("raster.png")));
+    const auto loaded = window.centralWidget()->grab().toImage();
+    QCOMPARE(loaded.pixelColor(500, 100), rasterColor);
+    QCOMPARE(brightness->value(), 0);
+
+    blocker.release();
+    QVERIFY(appearancePool->waitForDone(5000));
+    QCoreApplication::processEvents();
+    QCOMPARE(window.centralWidget()->grab().toImage(), loaded);
 }
 
 void ViewerTest::jpegOrientation_data()
@@ -499,20 +631,61 @@ void ViewerTest::filterAlgorithms()
     }
 }
 
+void ViewerTest::highDepthBilateralTransparency()
+{
+    QImage opaque(64, 64, QImage::Format_RGBA64);
+    std::mt19937 random(20261211);
+    for (int y = 0; y < opaque.height(); ++y) {
+        for (int x = 0; x < opaque.width(); ++x) {
+            const auto red = static_cast<quint16>(30000 + random() % 9000);
+            const auto green = static_cast<quint16>(30000 + random() % 9000);
+            const auto blue = static_cast<quint16>(30000 + random() % 9000);
+            opaque.setPixelColor(x, y, QColor::fromRgba64(red, green, blue));
+        }
+    }
+
+    auto transparent = opaque.copy();
+    const auto corner = opaque.pixelColor(0, 0).rgba64();
+    transparent.setPixelColor(0, 0, QColor::fromRgba64(corner.red(), corner.green(), corner.blue(), 0));
+    const sonoview::FilterSettings settings{sonoview::ImageFilter::Bilateral, 5, 30};
+    const auto regular = sonoview::applyFilter(opaque, settings);
+    const auto masked = sonoview::applyFilter(transparent, settings);
+    QCOMPARE(masked.pixelColor(0, 0), transparent.pixelColor(0, 0));
+    for (int y = 0; y < opaque.height(); ++y) {
+        for (int x = 0; x < opaque.width(); ++x) {
+            if (x * x + y * y > 4) {
+                QCOMPARE(masked.pixelColor(x, y), regular.pixelColor(x, y));
+            }
+        }
+    }
+}
+
 void ViewerTest::medianEquivalence_data()
 {
     QTest::addColumn<int>("format");
     QTest::addColumn<int>("kernel");
     QTest::addColumn<bool>("translucent");
+    QTest::addColumn<int>("width");
     for (const auto format : {QImage::Format_Grayscale8, QImage::Format_Grayscale16,
                               QImage::Format_RGBA8888, QImage::Format_RGBA64}) {
         for (int kernel : {3, 5}) {
             QTest::addRow("format-%d-kernel-%d-opaque", static_cast<int>(format), kernel)
-                << static_cast<int>(format) << kernel << false;
+                << static_cast<int>(format) << kernel << false << 13;
             if (format == QImage::Format_RGBA8888 || format == QImage::Format_RGBA64) {
                 QTest::addRow("format-%d-kernel-%d-translucent", static_cast<int>(format), kernel)
-                    << static_cast<int>(format) << kernel << true;
+                    << static_cast<int>(format) << kernel << true << 13;
             }
+        }
+    }
+    for (int kernel : {3, 5}) {
+        for (int width : {15, 16, 17, 33}) {
+            QTest::addRow("gray8-width-%d-kernel-%d", width, kernel)
+                << static_cast<int>(QImage::Format_Grayscale8) << kernel << false << width;
+        }
+        // Opaque RGB data has three bytes per pixel, so these widths straddle 16 bytes.
+        for (int width : {5, 6}) {
+            QTest::addRow("rgb8-width-%d-kernel-%d", width, kernel)
+                << static_cast<int>(QImage::Format_RGBA8888) << kernel << false << width;
         }
     }
 }
@@ -522,7 +695,8 @@ void ViewerTest::medianEquivalence()
     QFETCH(int, format);
     QFETCH(int, kernel);
     QFETCH(bool, translucent);
-    QImage source(13, 9, static_cast<QImage::Format>(format));
+    QFETCH(int, width);
+    QImage source(width, 9, static_cast<QImage::Format>(format));
     for (int y = 0; y < source.height(); ++y) {
         for (int x = 0; x < source.width(); ++x) {
             const auto sample = static_cast<quint16>((x * 2251 + y * 5121) % 65536);
