@@ -17,6 +17,7 @@
 #include <QFileDialog>
 #include <QImage>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMainWindow>
 #include <QMessageBox>
 #include <QSemaphore>
@@ -169,7 +170,16 @@ bool chooseFile(QAction* action, const QString& path)
         if (dialog->acceptMode() == QFileDialog::AcceptOpen) {
             dialog->selectNameFilter("All files (*)");
         }
-        dialog->selectFile(path);
+        // selectFile() may leave the focused file-name editor unchanged.
+        // Enter the absolute path explicitly, including when the drives differ.
+        auto* editor = dialog->findChild<QLineEdit*>("fileNameEdit");
+        if (!editor) {
+            qWarning("Cannot locate the non-native file-name editor");
+            dialog->reject();
+            return;
+        }
+        editor->setFocus();
+        editor->setText(path);
         if (dialog->selectedFiles() == QStringList{path}) {
             QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
             accepted = dialog->result() == QDialog::Accepted;

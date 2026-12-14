@@ -41,7 +41,7 @@ if(SONOVIEW_BUILD_VIEWER)
                                    navigationMeasurements measurementBoundaries restoreOriginal filterAlgorithms
                                    highDepthBilateralTransparency
                                    medianEquivalence filterWorkflow measurementExport calibrationAccuracy)
-            add_test(NAME sonoview.viewer.${test_case} COMMAND sonoview-viewer-tests ${test_case} -o -,txt)
+            add_test(NAME sonoview.viewer.${test_case} COMMAND sonoview-viewer-tests ${test_case} -o ${test_case}.qtlog,txt)
             set_tests_properties(sonoview.viewer.${test_case} PROPERTIES
                 ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_SCALE_FACTOR=1"
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Core>"
