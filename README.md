@@ -1,10 +1,27 @@
-# sonoview
+# SonoView v1.0
 
 Windows용 C++17 초음파 영상 뷰어입니다. Qt Widgets에서 PNG, JPEG와 비압축 단일 프레임, 부호 없는 8비트 `MONOCHROME2` DICOM을 엽니다. 콘솔과 Qt 화면은 DICOM 로더와 거리 계산을 공유합니다.
 
 구현 현황과 검증 결과는 [개발 진행 기록](docs/PROGRESS.md)에 정리합니다.
 
-## Antigravity에서 빌드
+## Windows x64에서 시작하기
+
+1. [v1.0 릴리스](https://github.com/ClockTick0127/sonoview/releases/tag/v1.0)에서 `SonoView-v1.0-win-x64.zip`을 받아 전체를 압축 해제합니다. DLL과 하위 폴더는 실행 파일과 함께 둡니다.
+2. `sonoview.exe`를 실행하고 **Ctrl+O**로 `demo/grid.dcm`을 엽니다. [시연 안내](docs/DEMO.md)에서 필터와 측정 예시를 볼 수 있습니다.
+3. 왼쪽 버튼으로 두 점을 차례대로 클릭합니다. **Measurements**에서 결과를 확인하고 **Export CSV** 또는 **Ctrl+S**로 저장합니다.
+
+![합성 DICOM에서 두 거리를 측정한 SonoView 화면](docs/viewer.png)
+
+RGB, 다중 프레임, 16비트 및 압축 픽셀 DICOM은 지원하지 않습니다. 테스트 및 학습용 뷰어이며 임상 진단용으로 검증되지 않았습니다.
+
+### 측정 목록과 CSV
+
+- 두 점에 공통으로 적용할 보정이 없거나 적용 가능한 영역의 배율이 서로 다르면 px로 표시합니다.
+- **Esc**는 현재 선과 선택점을 지웁니다. 다른 파일을 열거나 원본을 복원해도 기존 행은 유지됩니다. **Clear list**로 목록만 비울 수 있습니다. 창을 닫으면 목록이 사라지므로 먼저 내보내세요.
+- CSV는 UTF-8 BOM, 쉼표 구분, 소수점 이하 세 자리입니다. `Image`는 이번 실행 중 파일을 성공적으로 연 순번과 파일명입니다. `X1,Y1,X2,Y2`는 원본 왼쪽 위가 (0, 0)인 픽셀 좌표입니다. `Distance,Unit`은 표시한 거리와 단위입니다.
+- 공유 전 파일명에 식별 정보가 있는지 확인하세요. 경로나 DICOM 환자 태그는 내보내지 않습니다.
+
+## 소스에서 빌드
 
 이 폴더를 Antigravity IDE로 연 뒤 통합 터미널에서 x64 개발 환경을 시작합니다. 이 PC의 Visual Studio 2022 Build Tools와 vcpkg는 `E:\SonoViewTools`에 있습니다. 다른 환경에서는 설치 경로를 바꿉니다.
 
@@ -80,3 +97,15 @@ ctest --test-dir build/x64 -C Release --output-on-failure
 ```
 
 CTest는 Qt 오프스크린에서 이미지 열기, JPEG의 EXIF 방향 8가지, 확대·이동 후 거리, 밝기·명암 조절과 원본 복원, 세 필터의 결과와 두 Median 구현의 픽셀 일치, 필터 적용 후 원본 비교와 거리 유지를 확인합니다. PNG, JPEG와 DICOM 테스트 파일은 실행할 때 임시 폴더에 생성합니다.
+
+## 검증 및 패키징
+
+`ctest --test-dir build/x64 -C Release --repeat until-fail:5 --output-on-failure`로 테스트를 반복합니다. 추가 검사는 `SONOVIEW_CASES`에 절대 경로를 지정하고 `sonoview-viewer-tests.exe dicomSeries`로 실행합니다. 지원 파일 30개 이상(`0-*.dcm`)과 미지원 파일(`3-*.dcm`)을 구분해 준비합니다.
+
+PowerShell에서 Release 빌드, Qt, vcpkg 설치 폴더, x64 CRT 경로와 새 출력 폴더를 지정합니다. 스크립트는 합성 DICOM과 예시 CSV를 생성하고 DLL과 함께 압축합니다.
+
+```powershell
+.\scripts\package.ps1 -Bin build\x64\Release -Qt $env:QT_ROOT -Vcpkg build\x64\vcpkg_installed\x64-windows -Crt "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT" -Output build\dist
+```
+
+압축을 푼 폴더를 지정해 `.\scripts\smoke.ps1 -Package build\dist\SonoView-v1.0-win-x64`를 실행하면 합성 DICOM과 패키지 런타임 경로를 확인합니다. `-Cases`에 별도 검증 폴더를 지정하면 지원 파일도 검사합니다. Windows 11 x64에서 개발 도구 경로를 제외하고 검증했으며 개발 도구 미설치 PC 검사는 남아 있습니다.

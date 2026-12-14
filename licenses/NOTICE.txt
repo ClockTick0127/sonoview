@@ -1,0 +1,11 @@
+SonoView for Windows x64
+
+Qt 6.8.3 is dynamically linked under the GNU Lesser General Public License
+version 3. See LGPL-3.0-only.txt and GPL-3.0-only.txt. Qt and its plugins
+may be replaced with compatible builds. Modification and reverse engineering
+for debugging such modifications are permitted. See qtbase-6.8.3.spdx for
+Qt module and third-party attribution details.
+Qt source: https://download.qt.io/archive/qt/6.8/6.8.3/submodules/qtbase-everywhere-src-6.8.3.zip
+
+DCMTK 3.7.1, OpenCV 4.14.0 and zlib notices accompany the binaries.
+Microsoft Visual C++ Redistributable runtime files are from Visual Studio 2022.
