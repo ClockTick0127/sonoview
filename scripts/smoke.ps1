@@ -47,8 +47,10 @@ try {
             do {
                 Start-Sleep -Milliseconds 50
                 $handle = [ViewerSmoke]::Find($app.Id, "#1 $($file.Name) - SonoView")
-            } while (!$handle -and !$app.HasExited -and $watch.ElapsedMilliseconds -lt 5000)
-            if (!$handle) { throw "Failed to display $($file.Name)" }
+            } while ($handle -eq [IntPtr]::Zero -and !$app.HasExited -and $watch.ElapsedMilliseconds -lt 5000)
+            if ($handle -eq [IntPtr]::Zero -or $app.HasExited) { throw "Failed to display $($file.Name), exit $($app.ExitCode)" }
+            $loaded = @($app.Modules | Where-Object ModuleName -eq "qwindows.dll")
+            if ($loaded.Count -ne 1) { throw "Windows platform plugin missing" }
             foreach ($m in $app.Modules) {
                 if ($m.ModuleName -match '^(Qt6|opencv|dcmdata|ofstd|oficonv|oflog|libz|qwindows|qjpeg|qmodernwindowsstyle|msvcp140|vcruntime140|concrt140)' -and
                     !$m.FileName.StartsWith("$Package\", [StringComparison]::OrdinalIgnoreCase)) {

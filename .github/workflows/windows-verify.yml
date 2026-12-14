@@ -31,6 +31,9 @@ jobs:
           cmake --build build --config Release
           if ($LASTEXITCODE) { throw 'Driver build failed' }
           Copy-Item build\Release\sonoviewcheck.dll input\automation\generic
+          New-Item -ItemType Directory input\automation\platforms | Out-Null
+          $offscreen = (Get-ChildItem C:\testqt -Recurse -Filter qoffscreen.dll | Select-Object -First 1).FullName
+          Copy-Item $offscreen input\automation\platforms
           Copy-Item scripts\smoke.ps1,verification\guest.ps1 input
       - name: Check the release in a clean Windows Server Core 2022 container
         run: |

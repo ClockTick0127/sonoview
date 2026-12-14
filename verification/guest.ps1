@@ -17,13 +17,20 @@ $dir = 'C:\unpacked\SonoView-v1.0-win-x64'
 $exe = "$dir\sonoview.exe"
 if ((Get-FileHash $exe).Hash -ne '7C9CEF8F553C274681C1B2A275F9C1EAFD8121A7827D513EFB1E99D2C91B0D9A') { throw 'EXE changed' }
 # First run is uninstrumented. The release must load its own dependencies.
-& C:\input\smoke.ps1 -Package $dir
-Write-Output 'PASS unmodified standalone EXE, DICOM and runtime locations'
+$native = $false
+try {
+    & C:\input\smoke.ps1 -Package $dir
+    Write-Output 'PASS unmodified standalone EXE, DICOM and runtime locations'
+    $native = $true
+} catch {
+    Write-Output "NATIVE FAIL: $_"
+}
 # A separate Qt generic plugin drives widgets only in the next three processes.
 New-Item -ItemType Directory 'C:\checks' | Out-Null
 Copy-Item 'C:\input\automation' 'C:\checks\automation' -Recurse
 $env:QT_PLUGIN_PATH = 'C:\checks\automation'
-$env:QT_QPA_PLATFORM = 'windows'
+$env:QT_QPA_PLATFORM = if ($native) { 'windows' } else { 'offscreen' }
+Write-Output "Testing Qt platform $env:QT_QPA_PLATFORM"
 $env:QT_FORCE_STDERR_LOGGING = '1'
 $env:QT_DEBUG_PLUGINS = '1'
 $env:QT_SCALE_FACTOR = '1'
@@ -46,3 +53,4 @@ foreach ($i in 1..3) {
         Copy-Item $out C:\output -Recurse
     }
 }
+if (!$native) {throw 'Native startup failed, only offscreen results apply'}

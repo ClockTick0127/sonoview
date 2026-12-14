@@ -83,8 +83,8 @@ void verify() {
     for (auto *w : QApplication::topLevelWidgets())
         if (auto *main = qobject_cast<QMainWindow*>(w)) window = main;
     require(window && window->centralWidget(), "No main window");
-    require(QGuiApplication::platformName() == "windows", "Expected Windows Qt platform");
-    record("Windows platform, Qt " + QString::fromLatin1(qVersion()));
+    require(QGuiApplication::platformName() == qEnvironmentVariable("QT_QPA_PLATFORM"), "Expected Windows Qt platform");
+    record(QGuiApplication::platformName() + " platform, Qt " + QString::fromLatin1(qVersion()));
     QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     auto *view = window->centralWidget();
     view->setFixedSize(800, 600);
