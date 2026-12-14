@@ -1,7 +1,7 @@
-name: SonoView v1.0 clean Windows
+name: SonoView v1.0 clean Windows Server Core
 on:
   push:
-    branches: [verify/windows-v1]
+    branches: [verify/windows-v1-core]
 permissions:
   contents: read
 jobs:
@@ -32,11 +32,10 @@ jobs:
           if ($LASTEXITCODE) { throw 'Driver build failed' }
           Copy-Item build\Release\sonoviewcheck.dll input\automation\generic
           Copy-Item scripts\smoke.ps1,verification\guest.ps1 input
-      - name: Check the release in a clean Windows Server 2022 container
+      - name: Check the release in a clean Windows Server Core 2022 container
         run: |
-          $image = 'mcr.microsoft.com/windows/server:ltsc2022'
-          docker pull -q $image
-          if ($LASTEXITCODE) { throw 'Windows image pull failed' }
+          $image = 'mcr.microsoft.com/windows/servercore:ltsc2022'
+          docker info --format '{{.OSType}}'
           docker image inspect --format '{{.RepoDigests}}' $image
           docker run --rm --network none -v "$($pwd.Path)\input:C:\input:ro" -v "$($pwd.Path)\output:C:\output" $image powershell.exe -NoProfile -NonInteractive -File C:\input\guest.ps1
           if ($LASTEXITCODE) { throw 'Clean Windows test failed' }
