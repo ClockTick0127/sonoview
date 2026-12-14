@@ -132,44 +132,65 @@ void showViewer(QMainWindow& window, QSize viewport = {imageWidth, imageHeight})
     QCoreApplication::processEvents();
 }
 
-bool openImage(QMainWindow& window, const QString& path, bool waitForLoad = true)
+// The non-native dialog can still be populating its directory on the first tick.
+// Retry until the dialog accepts this exact file, independently of decoding.
+bool chooseFile(QAction* action, const QString& path)
 {
-    auto* open = findAction(window, "Open image");
-    const auto* indicator = window.statusBar()->findChild<QLabel*>("imageLoadingIndicator");
-    if (!open || !indicator) {
+    if (!action || !action->isEnabled()) {
         return false;
     }
-
-    bool selected = false;
+    bool accepted = false;
     QTimer picker;
     QObject::connect(&picker, &QTimer::timeout, [&] {
-        auto* modal = QApplication::activeModalWidget();
-        if (auto* dialog = qobject_cast<QFileDialog*>(modal); dialog && !selected) {
-            selected = true;
+        auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget());
+        if (!dialog) {
+            return;
+        }
+        if (dialog->acceptMode() == QFileDialog::AcceptOpen) {
             dialog->selectNameFilter("All files (*)");
-            dialog->selectFile(path);
+        }
+        dialog->selectFile(path);
+        if (dialog->selectedFiles() == QStringList{path}) {
             QMetaObject::invokeMethod(dialog, "accept", Qt::DirectConnection);
-        } else if (auto* warning = qobject_cast<QMessageBox*>(modal)) {
-            selected = false;
-            warning->reject();
+            accepted = dialog->result() == QDialog::Accepted;
         }
     });
     QTimer timeout;
     timeout.setSingleShot(true);
     QObject::connect(&timeout, &QTimer::timeout, [] {
+        qWarning("File dialog did not accept the requested path");
         if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget())) {
             dialog->reject();
         }
     });
     picker.start(10);
     timeout.start(5000);
-    open->trigger();
-    if (waitForLoad && selected) {
-        if (!QTest::qWaitFor([&] { return !selected || indicator->isHidden(); }, 5000)) {
-            return false;
+    action->trigger();
+    return accepted;
+}
+
+bool openImage(QMainWindow& window, const QString& path, bool waitForLoad = true)
+{
+    QSignalSpy opened(window.centralWidget(), SIGNAL(imageOpened()));
+    QSignalSpy failed(window.centralWidget(), SIGNAL(imageOpenFailed(QString,bool)));
+    QTimer warnings;
+    QObject::connect(&warnings, &QTimer::timeout, [] {
+        if (auto* warning = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            warning->reject();
         }
+    });
+    warnings.start(10);
+    if (!chooseFile(findAction(window, "Open image"), path)) {
+        return false;
     }
-    return selected && timeout.isActive();
+    if (!waitForLoad) {
+        return true;
+    }
+    if (!QTest::qWaitFor([&] { return !opened.isEmpty() || !failed.isEmpty(); }, 5000)) {
+        qWarning("No image load completion signal after file selection");
+        return false;
+    }
+    return opened.count() == 1 && failed.isEmpty();
 }
 
 QPointF pixelCenter(QPoint pixel)
