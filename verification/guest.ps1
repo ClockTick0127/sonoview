@@ -20,15 +20,21 @@ if ((Get-FileHash $exe).Hash -ne '7C9CEF8F553C274681C1B2A275F9C1EAFD8121A7827D51
 & C:\input\smoke.ps1 -Package $dir
 Write-Output 'PASS unmodified standalone EXE, DICOM and runtime locations'
 # A separate Qt generic plugin drives widgets only in the next three processes.
-$env:QT_PLUGIN_PATH = 'C:\input\automation'
+New-Item -ItemType Directory 'C:\checks' | Out-Null
+Copy-Item 'C:\input\automation' 'C:\checks\automation' -Recurse
+$env:QT_PLUGIN_PATH = 'C:\checks\automation'
+$env:QT_QPA_PLATFORM = 'windows'
+$env:QT_FORCE_STDERR_LOGGING = '1'
+$env:QT_DEBUG_PLUGINS = '1'
 $env:QT_SCALE_FACTOR = '1'
 foreach ($i in 1..3) {
-    $out = (New-Item -ItemType Directory "C:\output\run$i").FullName
-    $p = Start-Process -WindowStyle Hidden -FilePath $exe -WorkingDirectory $out -ArgumentList '-plugin sonoviewcheck' -PassThru
+    $out = (New-Item -ItemType Directory "C:\checks\run$i").FullName
+    $p = Start-Process -WindowStyle Hidden -FilePath $exe -WorkingDirectory $out -ArgumentList '-plugin sonoviewcheck' -RedirectStandardError "$out\qt.log" -PassThru
     $null = $p.Handle
     try {
         $finished = $p.WaitForExit(60000)
         if (Test-Path "$out\checks.txt") { Get-Content "$out\checks.txt" }
+        if (!$finished -or $p.ExitCode -ne 0) { Get-Content "$out\qt.log" -Tail 65 }
         if (!$finished) { throw 'Timed out waiting for the app to close' }
         if ($p.ExitCode -ne 0) { throw "App exit $($p.ExitCode)" }
         if (!(Select-String -Path "$out\checks.txt" -SimpleMatch 'PASS window close' -Quiet)) { throw 'Incomplete automation' }
@@ -37,5 +43,6 @@ foreach ($i in 1..3) {
     } finally {
         if (!$p.HasExited) { $p.Kill() }
         $p.Dispose()
+        Copy-Item $out C:\output -Recurse
     }
 }
