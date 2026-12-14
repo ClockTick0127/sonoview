@@ -1,4 +1,5 @@
 #include "filters.h"
+#include "image.h"
 #include "viewer.h"
 
 #include <dcmtk/config/osconfig.h>
@@ -6,7 +7,9 @@
 #include <dcmtk/dcmdata/dctk.h>
 #include <dcmtk/dcmdata/dcuid.h>
 
+#include <QAbstractButton>
 #include <QAction>
+#include <QDir>
 #include <QApplication>
 #include <QBuffer>
 #include <QComboBox>
@@ -22,6 +25,7 @@
 #include <QSlider>
 #include <QSpinBox>
 #include <QStatusBar>
+#include <QTableWidget>
 #include <QTemporaryDir>
 #include <QThreadPool>
 #include <QTimer>
@@ -49,7 +53,7 @@ void checkDicom(const OFCondition& result)
     }
 }
 
-void writeDicom(const QString& path)
+void writeDicom(const QString& path, bool demo = false)
 {
     DcmFileFormat file;
     auto& dataset = *file.getDataset();
@@ -80,6 +84,22 @@ void writeDicom(const QString& path)
 
     std::vector<Uint8> pixels(imageWidth * imageHeight, 80);
     pixels[impulse.y() * imageWidth + impulse.x()] = 176;
+    if (demo) {
+        // A synthetic calibration grid with speckle for comparing the smoothing filters.
+        std::mt19937 random(42);
+        for (int y = 0; y < imageHeight; ++y) {
+            for (int x = 0; x < imageWidth; ++x) {
+                const double r = std::hypot(x - 400., y - 330.);
+                int level = y < 113 ? 22 : 55;
+                if (r < 160) level = 110;
+                if (r < 90) level = 35;
+                if (std::abs(r - 90) < 2 || std::abs(r - 160) < 2) level = 215;
+                if (x % 50 == 0 || y % 50 == 0) level += 18;
+                if (y == 113) level = 215;
+                pixels[y * imageWidth + x] = level + static_cast<int>(random() % 41) - 20;
+            }
+        }
+    }
     auto pixelData = std::make_unique<DcmPixelData>(DcmTag(DCM_PixelData, EVR_OB));
     checkDicom(pixelData->putUint8Array(pixels.data(), static_cast<unsigned long>(pixels.size())));
     checkDicom(dataset.insert(pixelData.get()));
@@ -263,6 +283,10 @@ private slots:
     void jpegOrientation();
     void navigationMeasurements();
     void measurementBoundaries();
+    void measurementExport();
+    void calibrationAccuracy();
+    void dicomSeries();
+    void demoFiles();
     void restoreOriginal_data();
     void restoreOriginal();
     void filterAlgorithms();
@@ -520,6 +544,152 @@ void ViewerTest::measurementBoundaries()
     QCOMPARE(view.grab().toImage(), original);
     QCOMPARE(measure(window, lastColumn, {200, 150}),
              QString("Distance  4.000 px    |    (8, 3) to (4, 3)"));
+}
+
+void ViewerTest::measurementExport()
+{
+    QMainWindow window;
+    showViewer(window);
+    auto* table = window.findChild<QTableWidget*>();
+    auto* save = findAction(window, "Export CSV");
+    auto* clear = findAction(window, "Clear list");
+    QVERIFY(table && save && clear);
+    QVERIFY(!save->isEnabled() && !clear->isEnabled());
+    const QString name = QString::fromUtf8(u8"\uac80\uc0ac,01.dcm");
+    const auto path = fixtures_.filePath(name);
+    QVERIFY(QFile::copy(fixtures_.filePath("ultrasound.dcm"), path));
+    QVERIFY(openImage(window, path));
+    QCOMPARE(measure(window, pixelCenter({100, 200}), pixelCenter({110, 210})), insideDistance);
+    QCOMPARE(measure(window, pixelCenter({1, 200}), pixelCenter({11, 210})), outsideDistance);
+    findAction(window, "Clear measurement")->trigger();
+    QCOMPARE(table->rowCount(), 2);
+    QVERIFY(save->isEnabled() && clear->isEnabled());
+
+    const auto jpeg = fixtures_.filePath("rotated.jpg");
+    QVERIFY(writeOrientedJpeg(jpeg, jpeg_, 3));
+    QVERIFY(openImage(window, jpeg));
+    QFile broken(fixtures_.filePath("bad.dcm"));
+    QVERIFY(broken.open(QIODevice::WriteOnly));
+    broken.write("broken");
+    broken.close();
+    QVERIFY(!openImage(window, broken.fileName()));
+    measure(window, pixelCenter({794, 592}), pixelCenter({784, 582}));
+    QCOMPARE(table->rowCount(), 3);
+    const QList<QStringList> expected{
+        {"#1 " + name, "100", "200", "110", "210", "2.873", "mm"},
+        {"#1 " + name, "1", "200", "11", "210", "14.142", "px"},
+        {"#2 rotated.jpg", "5", "7", "15", "17", "14.142", "px"}};
+    QByteArray bytes = "\xef\xbb\xbfImage,X1,Y1,X2,Y2,Distance,Unit\r\n";
+    for (int row = 0; row < expected.size(); ++row) {
+        auto fields = expected[row];
+        for (int col = 0; col < fields.size(); ++col) {
+            QCOMPARE(table->item(row, col)->text(), fields[col]);
+        }
+        if (row < 2) {
+            fields[0] = "\"" + fields[0] + "\"";
+        }
+        bytes += fields.join(',').toUtf8() + "\r\n";
+    }
+    const auto output = fixtures_.filePath("results.csv");
+    QVERIFY(chooseFile(save, output));
+    QFile csv(output);
+    QVERIFY(csv.open(QIODevice::ReadOnly));
+    QCOMPARE(csv.readAll(), bytes);
+    QTimer::singleShot(0, [] {
+        if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget())) {
+            box->button(QMessageBox::Yes)->click();
+        }
+    });
+    clear->trigger();
+    QCOMPARE(table->rowCount(), 0);
+    QVERIFY(!save->isEnabled() && !clear->isEnabled());
+}
+
+void ViewerTest::calibrationAccuracy()
+{
+    const sonoview::CalibrationRegion region{{2, 3}, {5, 7}, 2., 2.5};
+    const auto distance = sonoview::measure({region}, {2, 3}, {5, 7});
+    QVERIFY(distance.inMillimetres);
+    QCOMPARE(distance.value, std::hypot(6., 10.));
+    const sonoview::CalibrationRegion other{{0, 0}, {8, 8}, 1., 1.};
+    const auto ambiguous = sonoview::measure({region, other}, {2, 3}, {5, 7});
+    QVERIFY(!ambiguous.inMillimetres);
+    QCOMPARE(ambiguous.value, 5.);
+    QCOMPARE(sonoview::measure({}, {7, 8}, {7, 8}).value, 0.);
+}
+
+void ViewerTest::dicomSeries()
+{
+    const auto path = qEnvironmentVariable("SONOVIEW_CASES");
+    if (path.isEmpty()) {
+        QSKIP("Set SONOVIEW_CASES to the private DICOM test directory");
+    }
+    const QDir cases(path);
+    const auto supported = cases.entryInfoList({"0-*.dcm"}, QDir::Files);
+    const auto unsupported = cases.entryInfoList({"3-*.dcm"}, QDir::Files);
+    QVERIFY(supported.size() >= 30);
+    QVERIFY(!unsupported.isEmpty());
+    QMainWindow window;
+    showViewer(window);
+    QSignalSpy failed(window.centralWidget(), SIGNAL(imageOpenFailed(QString,bool)));
+    for (int pass = 1; pass <= 3; ++pass) {
+        for (const auto& file : supported) {
+            QVERIFY(openImage(window, file.absoluteFilePath()));
+            QVERIFY(window.windowTitle().endsWith(file.fileName() + " - SonoView"));
+            QVERIFY(!window.centralWidget()->grab().isNull());
+        }
+        qInfo() << "pass" << pass << "loaded" << supported.size();
+    }
+    QVERIFY(failed.isEmpty());
+    const auto previous = window.centralWidget()->grab().toImage();
+    const auto title = window.windowTitle();
+    for (const auto& file : unsupported) {
+        QVERIFY(!openImage(window, file.absoluteFilePath()));
+        QCOMPARE(failed.count(), 1);
+        QVERIFY(failed.takeFirst().at(1).toBool());
+        QCOMPARE(window.windowTitle(), title);
+        QCOMPARE(window.centralWidget()->grab().toImage(), previous);
+    }
+    QFile truncated(fixtures_.filePath("truncated.dcm"));
+    QFile source(supported.first().absoluteFilePath());
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    QVERIFY(truncated.open(QIODevice::WriteOnly));
+    QCOMPARE(truncated.write(source.read(160)), 160);
+    truncated.close();
+    QVERIFY(!openImage(window, truncated.fileName()));
+    QCOMPARE(failed.count(), 1);
+    QVERIFY(!failed.takeFirst().at(1).toBool());
+    QCOMPARE(window.centralWidget()->grab().toImage(), previous);
+    qInfo() << "unsupported" << unsupported.size() << "truncated" << 1;
+}
+
+void ViewerTest::demoFiles()
+{
+    const auto path = qEnvironmentVariable("SONOVIEW_DEMO");
+    if (path.isEmpty()) {
+        QSKIP("Set SONOVIEW_DEMO to an empty output directory for the synthetic demo");
+    }
+    const QDir output(path);
+    QVERIFY(output.isEmpty());
+    const auto sample = output.filePath("grid.dcm");
+    writeDicom(sample, true);
+    QMainWindow window;
+    showViewer(window);
+    QVERIFY(openImage(window, sample));
+    auto* filter = window.findChild<QComboBox*>();
+    QVERIFY(filter);
+    filter->setCurrentText("Gaussian");
+    QCOMPARE(filter->currentText(), QString("Gaussian"));
+    QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+    QCoreApplication::processEvents();
+    measure(window, pixelCenter({100, 50}), pixelCenter({200, 50}));
+    measure(window, pixelCenter({310, 330}), pixelCenter({490, 330}));
+    QVERIFY(chooseFile(findAction(window, "Export CSV"), output.filePath("example.csv")));
+    window.centralWidget()->setMinimumSize(400, 300);
+    window.centralWidget()->setMaximumSize(QWIDGETSIZE_MAX, QWIDGETSIZE_MAX);
+    window.resize(1060, 840);
+    QCoreApplication::processEvents();
+    QVERIFY(window.grab().save(output.filePath("viewer.png")));
 }
 
 void ViewerTest::restoreOriginal_data()

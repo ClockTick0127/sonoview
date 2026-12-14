@@ -2,12 +2,14 @@
 
 #include "dicom.h"
 #include "filters.h"
+#include "measurements.h"
 
 #include <QAction>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QException>
 #include <QFileDialog>
+#include <QFileInfo>
 #include <QFutureWatcher>
 #include <QImage>
 #include <QImageReader>
@@ -172,6 +174,7 @@ ProcessedImage processImage(const std::shared_ptr<AppearanceJob>& job, Appearanc
 }
 
 struct ImageLoadResult {
+    QString fileName;
     QImage preview;
     std::vector<sonoview::CalibrationRegion> calibration;
     QImageIOHandler::Transformations orientation;
@@ -196,6 +199,7 @@ ImageLoadResult loadImage(const QString& path)
 {
     ImageLoadResult result;
     try {
+        result.fileName = QFileInfo(path).fileName();
         QImageReader reader(path);
         reader.setDecideFormatFromContent(true);
         const auto format = reader.format();
@@ -300,6 +304,7 @@ public:
     }
 
 signals:
+    void measurementCompleted(const QStringList& fields);
     void appearanceFailed();
     void imageOpened();
     void imageOpenFailed(const QString& error, bool unsupportedDicom);
@@ -393,13 +398,16 @@ protected:
             const auto second = originalImagePoint(*second_);
             const auto distance = sonoview::measure(calibration_, first, second);
             const auto unit = distance.inMillimetres ? tr("mm") : tr("px");
+            const auto value = QString::number(distance.value, 'f', 3);
             status_.showMessage(tr("Distance  %1 %2    |    (%3, %4) to (%5, %6)")
-                                    .arg(distance.value, 0, 'f', 3)
+                                    .arg(value)
                                     .arg(unit)
                                     .arg(first.x)
                                     .arg(first.y)
                                     .arg(second.x)
                                     .arg(second.y));
+            emit measurementCompleted({imageId_, QString::number(first.x), QString::number(first.y),
+                                       QString::number(second.x), QString::number(second.y), value, unit});
         }
         update();
     }
@@ -465,6 +473,9 @@ private:
             return;
         }
 
+        // Assign only on success. A pending or rejected file must never label the visible image.
+        imageId_ = QString("#%1 ").arg(++imageNumber_) + result.fileName;
+        window()->setWindowTitle(imageId_ + " - SonoView");
         preview_ = std::move(result.preview);
         calibration_ = std::move(result.calibration);
         orientation_ = result.orientation;
@@ -607,6 +618,8 @@ private:
     QFutureWatcher<ImageLoadResult> loadWatcher_;
     QString pendingImagePath_;
     bool loadingImage_ = false;
+    quint64 imageNumber_ = 0;
+    QString imageId_;
     QImage preview_;
     QImage adjustedPreview_;
     bool showOriginal_ = false;
@@ -697,6 +710,9 @@ void sonoview::configureViewer(QMainWindow& window, const QString& initialPath)
     auto* compare = filters->addAction(QObject::tr("Show original"));
     compare->setCheckable(true);
     compare->setEnabled(false);
+
+    auto* measurements = new Measurements(window, *filters);
+    QObject::connect(view, &ImageView::measurementCompleted, measurements, &Measurements::append);
 
     const auto resetAppearanceControls = [brightness, contrast, filter, kernel, colorSigma, compare, restore] {
         const QSignalBlocker blockBrightness(brightness);
