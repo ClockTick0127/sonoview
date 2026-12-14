@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.24)
+project(ReleaseVerification LANGUAGES CXX)
+find_package(Qt6 6.8.3 EXACT REQUIRED COMPONENTS Widgets)
+add_library(sonoviewcheck MODULE check.cpp)
+target_link_libraries(sonoviewcheck PRIVATE Qt6::Widgets)
+set_target_properties(sonoviewcheck PROPERTIES AUTOMOC ON)

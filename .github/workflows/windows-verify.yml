@@ -1,0 +1,49 @@
+name: SonoView v1.0 clean Windows
+on:
+  push:
+    branches: [verify/windows-v1]
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download released ZIP and build GUI driver outside test container
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory input\automation\generic,output | Out-Null
+          curl.exe --fail --retry 3 -sSL https://github.com/ClockTick0127/sonoview/releases/download/v1.0/SonoView-v1.0-win-x64.zip -o input\release.zip
+          curl.exe --fail --retry 3 -sSL 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_683/qt6_683/qt.qt6.683.win64_msvc2022_64/6.8.3-0-202503201308qtbase-Windows-Windows_11_23H2-MSVC2022-Windows-Windows_11_23H2-X86_64.7z' -o qt.7z
+          if ((Get-FileHash qt.7z).Hash -ne '41688269fac0565db956c66d9eecae777d16197e0c02cd81b88640c1f5d73d3f') { throw 'Bad Qt archive' }
+          7z x qt.7z -oC:\testqt -y -bso0
+          if ($LASTEXITCODE) { throw 'Qt extraction failed' }
+          $qt = (Get-ChildItem C:\testqt -Recurse -Filter Qt6Config.cmake | Select-Object -First 1).Directory.FullName
+          if (!$qt) { throw 'Missing Qt' }
+          cmake -S verification -B build -A x64 "-DQt6_DIR=$qt"
+          if ($LASTEXITCODE) { throw 'CMake failed' }
+          cmake --build build --config Release
+          if ($LASTEXITCODE) { throw 'Driver build failed' }
+          Copy-Item build\Release\sonoviewcheck.dll input\automation\generic
+          Copy-Item scripts\smoke.ps1,verification\guest.ps1 input
+      - name: Check the release in a clean Windows Server 2022 container
+        run: |
+          $image = 'mcr.microsoft.com/windows/server:ltsc2022'
+          docker pull -q $image
+          if ($LASTEXITCODE) { throw 'Windows image pull failed' }
+          docker image inspect --format '{{.RepoDigests}}' $image
+          docker run --rm --network none -v "$($pwd.Path)\input:C:\input:ro" -v "$($pwd.Path)\output:C:\output" $image powershell.exe -NoProfile -NonInteractive -File C:\input\guest.ps1
+          if ($LASTEXITCODE) { throw 'Clean Windows test failed' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-checks
+          path: output/
+          if-no-files-found: ignore
+          retention-days: 7
