@@ -108,4 +108,4 @@ PowerShell에서 Release 빌드, Qt, vcpkg 설치 폴더, x64 CRT 경로와 새 
 .\scripts\package.ps1 -Bin build\x64\Release -Qt $env:QT_ROOT -Vcpkg build\x64\vcpkg_installed\x64-windows -Crt "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT" -Output build\dist
 ```
 
-압축을 푼 폴더를 지정해 `.\scripts\smoke.ps1 -Package build\dist\SonoView-v1.0-win-x64`를 실행하면 합성 DICOM과 패키지 런타임 경로를 확인합니다. `-Cases`에 별도 검증 폴더를 지정하면 지원 파일도 검사합니다. Windows 11 x64에서 개발 도구 경로를 제외하고 검증했으며 개발 도구 미설치 PC 검사는 남아 있습니다.
+압축을 푼 폴더를 지정해 `.\scripts\smoke.ps1 -Package build\dist\SonoView-v1.0-win-x64`를 실행하면 합성 DICOM과 패키지 런타임 경로를 확인합니다. `-Cases`에 별도 검증 폴더를 지정하면 지원 파일도 검사합니다. 2026-12-15에 개발 도구가 없는 Windows Sandbox의 Windows 11 Enterprise x64에서 배포 실행 파일의 단독 실행을 확인했습니다. 합성 DICOM과 PNG 열기, 필터와 원본 복원, 거리 측정, CSV 내보내기, 정상 종료를 검사했으며 3회 모두 통과했습니다.
