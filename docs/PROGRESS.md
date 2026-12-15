@@ -244,9 +244,17 @@ Visual Studio Microsoft.CodeCoverage.Console 17.14.3의 네이티브 계측용 �
 
 5개 모듈이 각각 목표 80%를 넘었습니다. 최적화된 Release 실행 테스트와 커버리지 계측은 별도 빌드입니다.
 
-## 2026-12-15 · Windows Sandbox 최종 검증
+## 2026-12-14 · 개발 도구 없는 환경에서의 후속 검사
 
-개발 도구가 없는 Windows 11 Enterprise x64 빌드 26100.10251에서 배포 EXE를 단독 실행해 합성 DICOM 창과 패키지 DLL 로드를 확인했습니다. 자동 검사 3회 모두 필터 네 종류와 원본 복원, 거리 100.000 px 및 36.567 mm, 예시와 일치하는 CSV, 측정값을 유지한 PNG 전환, 정상 종료를 확인했습니다.
+- Windows PowerShell에서 `[IntPtr]::Zero`가 참으로 평가될 수 있어 기존 단독 실행 검사가 창을 찾지 못해도 성공할 수 있었습니다. 명시적인 핸들 비교와 qwindows.dll 확인을 적용하고, 개발 PC에서 배포 EXE로 실제 61개와 합성 1개를 다시 확인했습니다.
+- [Windows Server Core 2022 검사](https://github.com/ClockTick0127/sonoview/actions/runs/49264700121)에서 개발 도구가 없는 컨테이너의 일반 창 실행은 실패했습니다. 외부 Qt 오프스크린 플러그인과 검증용 드라이버로 같은 배포 EXE를 세 번 실행했습니다. DICOM 열기, 필터 4종 및 복원, 100.000 px와 36.567 mm, 예시 CSV 전체 일치, PNG 전환 후 측정 유지, 창 닫기와 종료 코드 0을 확인했습니다. 캡처에서 글자가 사각형으로 보였으므로 일반 창과 가독성은 미검증입니다.
+- [Windows Server 전체 이미지 검사](https://github.com/ClockTick0127/sonoview/actions/runs/49260517571)는 30분 제한으로 취소됐습니다. 데스크톱 환경 최종 판정은 보류합니다.
+
+## 2026-12-15 · Windows Sandbox 최종 호환성 검증 통과
+
+Windows Sandbox 게스트(Windows 11 Enterprise x64 빌드 26100.10251)에서 개발 도구 미설치를 점검하고, 게시한 v1.0 ZIP과 EXE의 SHA-256을 확인했습니다. 단독 실행에서 Windows 창을 열고 합성 DICOM을 표시했으며 배포본에 포함된 DLL을 로드했습니다.
+
+Windows 플랫폼에서 테스트용 Qt 플러그인으로 실행한 3회 검사에서 DICOM 및 PNG 열기, 필터 4종과 원본 복원, 100.000 px 및 36.567 mm 측정, 영상 전환 시 측정 유지, CSV 저장, 정상 종료를 확인했습니다. 파일 선택에는 Qt 파일 대화상자를 사용했습니다. 세 CSV가 배포본의 예시와 바이트 단위로 일치했고 화면 캡처에서 글자가 정상 표시됐습니다.
 
 ## 갱신 방법
 
